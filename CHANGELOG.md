@@ -32,6 +32,10 @@ maintained on the `1.x` branch for security fixes only.
 - `config check` now logs in to the database, reaches the bucket and starts and aborts a test upload (`--offline` to skip)
 - `HEARTBEAT_URL`: healthchecks.io-style start, success and failure pings
 - Process hardening: umask 077, no core dumps, not dumpable; `backup` and `run` refuse root unless `ALLOW_ROOT=true`
+- The image is built `FROM scratch`: the binary, `mariadb-dump` with its six libraries, the CA bundle; no shell or package manager; 36 MB (from 85 MB); 0 known vulnerabilities. A trimmed package database and `cargo auditable` keep it fully scannable
+- Release workflow: native x86_64 and arm64 binaries, a multi-arch image on Docker Hub and GHCR with SBOM and provenance, keyless cosign signatures for images and binaries, build attestations, and a GitHub release; it refuses tags whose CI did not pass
+- CI runs the built image against MariaDB and MinIO under a 96 MiB memory limit, and fails on fixable HIGH/CRITICAL vulnerabilities
+- README for v2, `MIGRATION.md`, IAM and Lifecycle templates in `docs/aws/`, and a hardened `docker-compose.example.yml`
 
 ### Removed
 - `DB_CONNECT_TIMEOUT`: `mariadb-dump` has no connect timeout option; `BACKUP_TIMEOUT` bounds the whole run

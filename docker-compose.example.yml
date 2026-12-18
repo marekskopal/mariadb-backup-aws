@@ -1,0 +1,42 @@
+# Example deployment: backs up daily at 01:00 UTC (the image's default `run` command).
+# Copy, set the values, and keep secrets in files, not in this file or the environment.
+#
+#   docker compose -f docker-compose.example.yml up -d
+#   docker compose -f docker-compose.example.yml run --rm mariadb-backup-aws config check
+
+services:
+    mariadb-backup-aws:
+        image: marekskopal/mariadb-backup-aws:2
+        restart: unless-stopped
+        # Hardening: the image already runs as UID 65532 and has no shell.
+        read_only: true
+        cap_drop: [ALL]
+        security_opt: ['no-new-privileges:true']
+        mem_limit: 128m
+        environment:
+            DB_HOST: mariadb
+            DB_USER: backup
+            DB_PASSWORD_FILE: /run/secrets/db_password
+            # DB_DATABASES: app,reporting   # all databases when unset
+            S3_BUCKET: my-backups
+            S3_PREFIX: prod/mariadb
+            AWS_REGION: eu-central-1
+            # S3_EXPECTED_BUCKET_OWNER: '123456789012'
+            # Prefer an IAM role (EC2 instance profile, ECS task role, EKS) over static keys.
+            AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+            AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+            ENCRYPTION: age
+            AGE_RECIPIENTS_FILE: /run/secrets/age_recipients
+            # BACKUP_SCHEDULE: '0 1 * * *'   # the image's default
+            # HEARTBEAT_URL: https://hc-ping.com/your-check-uuid
+        secrets:
+            - db_password
+            - age_recipients
+
+secrets:
+    db_password:
+        file: ./secrets/db_password
+    age_recipients:
+        # The public key only; `docker run --rm marekskopal/mariadb-backup-aws:2 keygen`
+        # prints a key pair. Keep the private key offline.
+        file: ./secrets/age_recipients.txt

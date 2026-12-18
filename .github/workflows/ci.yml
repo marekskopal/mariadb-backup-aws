@@ -63,6 +63,18 @@ jobs:
       # packaged client is older. E2E_REQUIRED makes a skipped suite fail.
       - name: Run end-to-end tests
         run: docker compose -f docker-compose.test.yml run --rm e2e
+      # The built image against the same stack, under the 96 MiB memory budget (spec
+      # §11): a 250 MB random-data database (a ~500 MB dump), encrypted. Exceeding the
+      # limit gets the container OOM-killed and fails the step.
+      - name: Build the image
+        run: docker build -t mariadb-backup-aws:test .
+      - name: Image against the stack within the memory budget
+        run: |
+          docker compose -f docker-compose.test.yml exec -T mariadb mariadb -uroot -proot -e "
+            CREATE DATABASE memtest; USE memtest; CREATE TABLE t (id INT PRIMARY KEY, data BLOB);
+            INSERT INTO t SELECT seq, RANDOM_BYTES(1024) FROM seq_1_to_250000;"
+          docker compose -f docker-compose.test.yml run --rm image config check
+          docker compose -f docker-compose.test.yml run --rm image backup
       - name: Stack logs on failure
         if: failure()
         run: docker compose -f docker-compose.test.yml logs mariadb minio
@@ -90,4 +102,14 @@ jobs:
         run: |
           docker run --rm mariadb-backup-aws:ci --version
           docker run --rm --entrypoint mariadb-dump mariadb-backup-aws:ci --version
-          test "$(docker run --rm --entrypoint id mariadb-backup-aws:ci -u)" = 65532
+          test "$(docker inspect -f '{{.Config.User}}' mariadb-backup-aws:ci)" = 65532:65532
+          # A scratch image: there must be no shell to exec into.
+          ! docker run --rm --entrypoint /bin/sh mariadb-backup-aws:ci -c true
+      # Fixable HIGH and CRITICAL findings fail the build: in the Alpine packages that
+      # ship (the image carries a package database trimmed to exactly those) and in the
+      # Rust crates (cargo-auditable embeds the list in the binary).
+      - name: Vulnerability scan
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 mariadb-backup-aws:ci

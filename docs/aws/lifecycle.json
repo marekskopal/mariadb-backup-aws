@@ -1,0 +1,12 @@
+{
+  "Rules": [
+    {
+      "ID": "expire-mariadb-backups",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "PREFIX/" },
+      "Expiration": { "Days": 35 },
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 35 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 1 }
+    }
+  ]
+}

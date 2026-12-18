@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## State of the repository
 
-`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). **M0–M4 are done**: every command in spec §4.1 works and is tested end to end. Next is M5: the hardened image (minimal runtime stage, signing, SBOM, provenance), the v2 README, `MIGRATION.md`, IAM and Lifecycle templates, and the peak-memory test.
+`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). **M0–M5 are done**: every command works and is tested end to end; the image is `scratch`-based, scanned and memory-tested in CI; the release workflow signs and attests. Next is M6: tag `v2.0.0-rc.1` (bump the workspace version first; the release workflow refuses a mismatched tag) and run it in staging next to v1 with restore drills.
 
 v1 (PHP) lives on the **`1.x`** branch, which receives security fixes only. Do not port PHP code; port the lessons recorded below and in the spec.
 
@@ -37,6 +37,10 @@ End-to-end suite (MariaDB 11.8 + MinIO; the tests run in the pinned Rust Alpine 
 
 ```bash
 docker compose -f docker-compose.test.yml run --rm e2e
+# The built image against the same stack, under the 96 MiB memory budget (needs the
+# bucket the e2e run creates and a `memtest` database; see the CI end-to-end job):
+docker build -t mariadb-backup-aws:test .
+docker compose -f docker-compose.test.yml run --rm image backup
 docker compose -f docker-compose.test.yml down -v
 ```
 
@@ -56,6 +60,7 @@ Cargo workspace (spec §9):
 - New dependencies must pass `cargo deny check`; add a licence to `deny.toml` only after checking the crate.
 - GitHub Actions are pinned by commit SHA with the release in a comment; workflows default to `permissions: contents: read`.
 - Base images in the `Dockerfile` are pinned by tag **and** digest; bump both together.
+- The final image is `scratch`: anything new `mariadb-dump` needs must be copied in the `runtime-files` stage. That stage also writes the trimmed package database (only the packages whose files ship); keep it, or scanners go blind to the libraries. The `docker-smoke` job asserts there is no shell and runs Trivy as a gate.
 - Secrets never come from command-line flags or the config file, never reach logs, and are not inherited by the `mariadb-dump` child (spec §6).
 - `DB_DUMP_OPTIONS` is an allowlist of exact option names in `crates/core/src/dump.rs`. Never turn it into a denylist: MariaDB accepts option prefixes (`--result=` is `--result-file=`), `_` for `-` and `--loose-`/`--skip-` variants, so forbidden names can always be spelled another way.
 - The option file reaches `mariadb-dump` through its stdin (`--defaults-extra-file=/dev/stdin`); quoting is `dump::quote`, verified against a real server and fuzzed (`option_quote`). Only options every `[client]` program knows may go in it: `mariadb-dump` exits on an unknown one (that is why there is no connect timeout).

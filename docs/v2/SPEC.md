@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft, for review (all open questions decided 2026-12-18; M0–M4 done) |
+| Status | Draft, for review (all open questions decided 2026-12-18; M0–M5 done; next: `2.0.0-rc.1`, M6) |
 | Target | v2.0.0, a full rewrite in Rust; nothing carries over from the v1 PHP code base |
 | Date | 2026-12-18 |
 
@@ -253,6 +253,7 @@ The config file is a flat TOML table whose keys are the environment names in low
 | `S3_PREFIX` | `--s3-prefix` | `backup` | |
 | `AWS_REGION` | `--aws-region` | from chain | |
 | `S3_ENDPOINT` | `--s3-endpoint` | AWS | Enables path-style addressing, as in v1 |
+| `S3_ALLOW_INSECURE_ENDPOINT` | | `false` | Allows an `http://` endpoint (local testing) |
 | `S3_EXPECTED_BUCKET_OWNER` | | — | Strongly recommended on AWS |
 | `S3_SSE`, `S3_SSE_KMS_KEY_ID` | | `AES256` | |
 | `S3_OBJECT_LOCK_MODE`, `S3_OBJECT_LOCK_DAYS` | | off | |
@@ -263,9 +264,12 @@ The config file is a flat TOML table whose keys are the environment names in low
 | `RETENTION_MODE`, `RETENTION_COUNT` | | `lifecycle`, — | |
 | `BACKUP_SCHEDULE` | `--schedule` | — | Required for `run`; cron expression in UTC |
 | `BACKUP_TIMEOUT` | | `6h` | |
+| `BACKUP_METADATA_DATABASES` | | `false` | Database names in object metadata |
 | `HEARTBEAT_URL` | | — | §8.3 |
 | `LOG_FORMAT` | `--log-format` | `text` | `text` or `json` |
-| `LOG_LEVEL` | | `info` | |
+| `LOG_LEVEL` | | `info` | Applies to this tool; dependencies log at `warn` |
+| `ALLOW_ROOT` | | `false` | `backup` and `run` refuse root otherwise |
+| `CONFIG_FILE` | `--config` | — | TOML file, lowest precedence |
 
 ### 8.2 Exit codes
 
@@ -323,9 +327,11 @@ Cargo workspace
   - Static `x86_64` and `aarch64` Linux musl binaries on GitHub Releases, with SHA-256 sums and **cosign** signatures.
   - Docker image (multi-arch) on Docker Hub (and GHCR), signed with cosign, with an **SBOM** (CycloneDX) and **SLSA provenance** attestation.
   - Publishing to crates.io is optional (Q4).
-- Base image: **Alpine** (decided, Q2) with only the `mariadb-client` package for `mariadb-dump` and its libraries, plus the static musl binary. Run as non-root UID `65532`, digest-pinned `FROM`, `apk upgrade` at build time, the `apk` cache removed. Alpine keeps a shell; that is accepted in exchange for a maintained `mariadb-client` package.
-- M1 baseline (Alpine 3.25.1, `mariadb-client` 11.8.10): **71.5 MB, 12 CVEs** (3 high, 6 medium, 3 low), all in BusyBox applets (`wget`, `awk`, the shell) that neither `mariadb-dump` nor the tool uses, and none of them fixed in Alpine 3.25 yet. M5 option, still built from Alpine packages: copy only `mariadb-dump`, its shared libraries (`libssl`, `libcrypto`, `libz`, `libstdc++`, `libgcc_s`, musl) and its client plugins into an empty (`scratch`) runtime stage. That removes BusyBox and the shell, and with them every current CVE.
-- Recommended runtime settings (documented in the Compose and k8s examples): `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` only if the memfd path is unavailable, memory limit `128m`.
+- Image (decided Q2: Alpine as the source of `mariadb-dump`; built in M5): the final stage is **`scratch`**. It holds the static binary, `mariadb-dump` with the six shared libraries `ldd` reports (musl, `libssl`, `libcrypto`, `libz`, `libstdc++`, `libgcc_s`), its charset files, the CA bundle, and `passwd`/`group` entries for UID 65532. There is no shell, BusyBox or package manager. The files are copied from an Alpine 3.25 stage that runs `apk upgrade`; base images are pinned by tag and digest. The image is **36 MB** (85 MB with an Alpine runtime).
+- The image ships a package database trimmed to the 9 Alpine packages whose files are in it, plus `/etc/os-release`. Scanners therefore check exactly what ships: without a database they would skip the libraries, and with the full one they would report BusyBox, which is not there. The binary is built with `cargo auditable`, so scanners also see its crates. Trivy, M5: **0 vulnerabilities** in both (the Alpine runtime had 12, all BusyBox). CI fails on any fixable HIGH or CRITICAL finding.
+- Build-time SBOM: `docker buildx --sbom=true` with `BUILDKIT_SBOM_SCAN_STAGE` set on the Alpine stage.
+- Recommended runtime settings (in `docker-compose.example.yml`, and used by CI's image test): `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, memory limit `128m`. No tmpfs is needed.
+- Release (`.github/workflows/release.yml`, on a `v2.*` tag): refuses unless the tag matches the crate version and CI passed on that commit; builds the binary natively on x86_64 and arm64 runners; builds the multi-arch image from those binaries (`BINARY_SOURCE=prebuilt`); runs the smoke test and the vulnerability gate; pushes to Docker Hub and GHCR with SBOM and `mode=max` provenance; signs the image and the binaries with keyless cosign; attests the binaries' build provenance; and creates the GitHub release with `SHA256SUMS`. Prereleases get only their exact version tag.
 
 ---
 
@@ -340,7 +346,7 @@ Cargo workspace
 | End-to-end (`docker compose -f docker-compose.test.yml run --rm e2e`: MariaDB 11.8 + MinIO) | Backup, drop, restore with the `mariadb` client, then compare checksums, routines, triggers, events and views, both unencrypted and post-quantum encrypted; a multipart backup; a failed dump stores nothing and leaves no pending upload; the password canary (`"`, `\`, `'`, `#`, `$()`, backticks, newline, trailing space) through `DB_PASSWORD_FILE`; `If-None-Match` collision; DB TLS verify (the default); count-mode retention keeps the newest own backups and leaves v1 and unrelated objects alone; the Lifecycle check warns without a rule and not with one; Object Lock is applied, and a locked backup survives a retention delete as a version; SSE-KMS. `ExpectedBucketOwner` is not covered: MinIO ignores the header, so only AWS enforces it |
 | Image smoke | The built image runs `--version` and `config check` before it is pushed (keeps v1's `docker-smoke` job) |
 
-Targets: `core` has ~100 % line coverage. A test fails if peak RSS during a 1 GiB synthetic dump exceeds 96 MiB.
+Memory budget: CI runs the built image against the stack with a hard 96 MiB limit and no swap (read-only, all capabilities dropped), backing up a 250 MB random-data database (a ~500 MB dump), encrypted; exceeding the budget OOM-kills it. Measured in M5: it passes at 40 MiB and is killed at 32 MiB, so the budget has more than 2× headroom. A 1 GiB dump was not used because memory does not depend on dump size and CI time does.
 
 ---
 
@@ -385,5 +391,5 @@ Targets: `core` has ~100 % line coverage. A test fails if peak RSS during a 1 Gi
 | M2 ✅ | Pipeline: dump → zstd → (optional age) → multipart, commit protocol, signals, timeouts; the `backup` command | E2E: backup, restore and diff; failed dump leaves nothing behind |
 | M3 ✅ | Retention (`lifecycle` check, `count`), Object Lock, SSE-KMS, ExpectedBucketOwner | E2E rotation and lock tests |
 | M4 ✅ | `run` mode, heartbeat, `list`, `restore`, `keygen`, `config check`, process hardening | Binary tests for every command and exit code |
-| M5 | Hardened image, cosign, SBOM, provenance, docs (`README`, `MIGRATION.md`, IAM and Lifecycle templates) | Image smoke test; peak RSS test passes |
+| M5 ✅ | Hardened image, cosign, SBOM, provenance, docs (`README`, `MIGRATION.md`, IAM and Lifecycle templates) | Image smoke test; peak RSS test passes |
 | M6 | `2.0.0-rc.1` in staging alongside v1 for 2 weeks, with restore drills | Restored data matches; tag `v2.0.0` |

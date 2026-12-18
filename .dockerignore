@@ -1,6 +1,7 @@
-# Only the Rust workspace is needed to build the image.
+# Only the Rust workspace (and, for release builds, dist/) is needed to build the image.
 *
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
 !crates/
+!dist/

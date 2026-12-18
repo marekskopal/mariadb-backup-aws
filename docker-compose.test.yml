@@ -77,6 +77,45 @@ services:
                 apk add -q musl-dev gcc g++ make mariadb-client
                 && cargo test --locked -p mariadb-backup-aws --test e2e -- --test-threads=4
 
+    # The built image itself against the stack, under a hard memory limit (spec §11):
+    # exceeding the 96 MiB budget gets the container OOM-killed (exit 137). Needs the
+    # bucket the e2e suite creates, and an image tagged mariadb-backup-aws:test:
+    #
+    #   docker build -t mariadb-backup-aws:test .
+    #   docker compose -f docker-compose.test.yml run --rm image config check
+    #   docker compose -f docker-compose.test.yml run --rm image backup
+    image:
+        image: mariadb-backup-aws:test
+        pull_policy: never
+        profiles: [image]
+        depends_on:
+            mariadb:
+                condition: service_healthy
+            minio:
+                condition: service_healthy
+        mem_limit: 96m
+        memswap_limit: 96m
+        read_only: true
+        cap_drop: [ALL]
+        security_opt: ['no-new-privileges:true']
+        volumes:
+            - ./crates/core/tests/data/pq-recipient.txt:/run/secrets/age-recipients:ro
+        environment:
+            DB_HOST: mariadb
+            DB_USER: root
+            DB_PASSWORD: root
+            DB_DATABASES: memtest
+            S3_BUCKET: mariadb-backup-test
+            S3_PREFIX: image
+            S3_ENDPOINT: http://minio:9000
+            S3_ALLOW_INSECURE_ENDPOINT: 'true'
+            AWS_REGION: us-east-1
+            AWS_ACCESS_KEY_ID: minioadmin
+            AWS_SECRET_ACCESS_KEY: minioadmin
+            AWS_EC2_METADATA_DISABLED: 'true'
+            ENCRYPTION: age
+            AGE_RECIPIENTS_FILE: /run/secrets/age-recipients
+
 volumes:
     cargo-registry:
     e2e-target:
