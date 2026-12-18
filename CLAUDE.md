@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## State of the repository
 
-`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). **M0–M2 are done** (skeleton, CI, image; `core`, `config check`, fuzzing; the pipeline and the `backup` command, tested end to end); next is M3, retention and the remaining S3 features.
+`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). **M0–M3 are done** (skeleton, CI, image; `core`, `config check`, fuzzing; the pipeline and the `backup` command; retention, Object Lock, SSE-KMS; all tested end to end); next is M4: `run` mode, heartbeat, `list`, `restore`, `keygen` and connectivity checks in `config check`.
 
 v1 (PHP) lives on the **`1.x`** branch, which receives security fixes only. Do not port PHP code; port the lessons recorded below and in the spec.
 
@@ -59,6 +59,7 @@ Cargo workspace (spec §9):
 - Secrets never come from command-line flags or the config file, never reach logs, and are not inherited by the `mariadb-dump` child (spec §6).
 - `DB_DUMP_OPTIONS` is an allowlist of exact option names in `crates/core/src/dump.rs`. Never turn it into a denylist: MariaDB accepts option prefixes (`--result=` is `--result-file=`), `_` for `-` and `--loose-`/`--skip-` variants, so forbidden names can always be spelled another way.
 - The option file reaches `mariadb-dump` through its stdin (`--defaults-extra-file=/dev/stdin`); quoting is `dump::quote`, verified against a real server and fuzzed (`option_quote`). Only options every `[client]` program knows may go in it: `mariadb-dump` exits on an unknown one (that is why there is no connect timeout).
+- Count-mode retention may only ever delete keys `naming::parse_object_key` recognises, never the backup just uploaded (`core::retention::select_for_deletion`). Keep that the single place that decides.
 - Encryption accepts post-quantum age recipients (`age1pq1…`) only; do not re-enable the age crate's `legacy` feature for X25519 encryption.
 
 ## Testing

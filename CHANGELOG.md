@@ -23,6 +23,8 @@ maintained on the `1.x` branch for security fixes only.
 - `backup`: streams `mariadb-dump` through zstd and optional age encryption into an S3 multipart upload, without touching local disk. The upload is completed only after the dump exits successfully with output; a failed dump, failed upload, timeout (exit 6) or SIGINT/SIGTERM aborts it, so nothing is stored. Objects are written with `If-None-Match: *`, SSE, SHA-256 part checksums and metadata
 - Client-side encryption to post-quantum age recipients (`ENCRYPTION=age`, `AGE_RECIPIENTS=age1pq1…`)
 - End-to-end suite against MariaDB 11.8 and MinIO, run in CI: backup and restore to identical data (plain and encrypted), multipart, failed dumps, a hostile password, no overwrite
+- Retention: `RETENTION_MODE=lifecycle` (default) checks before each backup that an S3 Lifecycle rule expires objects under the prefix and warns if not; `RETENTION_MODE=count` keeps the newest `RETENTION_COUNT` v2 backups after a successful upload and never touches v1 backups or unrelated objects (exit 5 if a delete fails; the new backup is stored)
+- Object Lock (`S3_OBJECT_LOCK_MODE`, `S3_OBJECT_LOCK_DAYS`) and SSE-KMS (`S3_SSE=aws:kms`), covered end to end
 
 ### Removed
 - `DB_CONNECT_TIMEOUT`: `mariadb-dump` has no connect timeout option; `BACKUP_TIMEOUT` bounds the whole run

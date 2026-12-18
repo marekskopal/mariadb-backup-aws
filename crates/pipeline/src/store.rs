@@ -49,4 +49,13 @@ pub trait ObjectStore: Send + Sync + 'static {
         key: &str,
         upload_id: &str,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Lists every key under `prefix` (all pages).
+    fn list_keys(
+        &self,
+        prefix: &str,
+    ) -> impl Future<Output = Result<Vec<String>, StoreError>> + Send;
+
+    /// Deletes the given keys. Fails if any of them could not be deleted, naming them.
+    fn delete_keys(&self, keys: &[String]) -> impl Future<Output = Result<(), StoreError>> + Send;
 }

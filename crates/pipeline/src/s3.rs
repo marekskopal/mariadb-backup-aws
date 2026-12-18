@@ -10,9 +10,11 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::error::DisplayErrorContext;
 use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{
-    ChecksumAlgorithm, CompletedMultipartUpload, ObjectLockMode, ServerSideEncryption,
+    ChecksumAlgorithm, CompletedMultipartUpload, Delete, ExpirationStatus, ObjectIdentifier,
+    ObjectLockMode, ServerSideEncryption,
 };
 use mariadb_backup_aws_core::config::{self, ObjectLock, S3Config, Sse};
+use mariadb_backup_aws_core::retention::LifecycleRule;
 
 use crate::store::{CompletedPart, ObjectStore, StoreError};
 
@@ -58,7 +60,64 @@ impl S3Store {
             object_lock: config.object_lock,
         }
     }
+
+    /// The bucket's Lifecycle rules; `Ok(None)` when it has none.
+    pub async fn lifecycle_rules(&self) -> Result<Option<Vec<LifecycleRule>>, StoreError> {
+        let output = match self
+            .client
+            .get_bucket_lifecycle_configuration()
+            .bucket(&self.bucket)
+            .set_expected_bucket_owner(self.expected_bucket_owner.clone())
+            .send()
+            .await
+        {
+            Ok(output) => output,
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|r| r.status().as_u16() == 404) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(self::error(error)),
+        };
+
+        Ok(Some(
+            output
+                .rules()
+                .iter()
+                .map(|rule| {
+                    let filter = rule.filter();
+                    #[allow(
+                        deprecated,
+                        reason = "a rule written with the legacy top-level Prefix still applies"
+                    )]
+                    let legacy_prefix = rule.prefix();
+                    LifecycleRule {
+                        enabled: rule.status() == &ExpirationStatus::Enabled,
+                        prefix: filter
+                            .and_then(|f| f.prefix())
+                            .or(legacy_prefix)
+                            .map(str::to_owned),
+                        other_filters: filter.is_some_and(|f| {
+                            f.tag().is_some()
+                                || f.and().is_some()
+                                || f.object_size_greater_than().is_some()
+                                || f.object_size_less_than().is_some()
+                        }),
+                        expiration_days: rule.expiration().and_then(aws_sdk_s3::types::LifecycleExpiration::days),
+                        abort_incomplete_upload_days: rule
+                            .abort_incomplete_multipart_upload()
+                            .and_then(aws_sdk_s3::types::AbortIncompleteMultipartUpload::days_after_initiation),
+                    }
+                })
+                .collect(),
+        ))
+    }
 }
+
+/// `DeleteObjects` takes at most 1,000 keys per request.
+const DELETE_BATCH: usize = 1_000;
 
 fn error(error: impl std::error::Error) -> StoreError {
     StoreError(DisplayErrorContext(error).to_string())
@@ -171,6 +230,69 @@ impl ObjectStore for S3Store {
             .map_err(error)?;
 
         Ok(())
+    }
+
+    async fn list_keys(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        let mut pages = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .set_expected_bucket_owner(self.expected_bucket_owner.clone())
+            .into_paginator()
+            .send();
+
+        let mut keys = Vec::new();
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(error)?;
+            keys.extend(
+                page.contents()
+                    .iter()
+                    .filter_map(|object| object.key().map(str::to_owned)),
+            );
+        }
+        Ok(keys)
+    }
+
+    async fn delete_keys(&self, keys: &[String]) -> Result<(), StoreError> {
+        let mut failed = Vec::new();
+        for batch in keys.chunks(DELETE_BATCH) {
+            let objects = batch
+                .iter()
+                .map(|key| ObjectIdentifier::builder().key(key).build().map_err(error))
+                .collect::<Result<Vec<_>, _>>()?;
+            let output = self
+                .client
+                .delete_objects()
+                .bucket(&self.bucket)
+                .set_expected_bucket_owner(self.expected_bucket_owner.clone())
+                .delete(
+                    Delete::builder()
+                        .set_objects(Some(objects))
+                        .quiet(true)
+                        .build()
+                        .map_err(error)?,
+                )
+                .send()
+                .await
+                .map_err(error)?;
+            failed.extend(output.errors().iter().map(|e| {
+                format!(
+                    "{}: {}",
+                    e.key().unwrap_or("?"),
+                    e.message().or(e.code()).unwrap_or("unknown error")
+                )
+            }));
+        }
+
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(StoreError(format!(
+                "could not delete {}",
+                failed.join("; ")
+            )))
+        }
     }
 
     async fn abort_upload(&self, key: &str, upload_id: &str) -> Result<(), StoreError> {

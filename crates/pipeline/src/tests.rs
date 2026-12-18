@@ -33,6 +33,8 @@ struct State {
 struct FakeStore {
     state: Mutex<State>,
     fail_part: Option<i32>,
+    /// Keys whose deletion fails, like Object-Locked objects in a bucket without versioning.
+    undeletable: Vec<String>,
 }
 
 impl FakeStore {
@@ -121,6 +123,35 @@ impl ObjectStore for FakeStore {
         state.uploads.remove(upload_id);
         state.aborted.push(upload_id.to_owned());
         Ok(())
+    }
+    async fn list_keys(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .state()
+            .objects
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+
+    async fn delete_keys(&self, keys: &[String]) -> Result<(), StoreError> {
+        let mut state = self.state();
+        let mut failed = Vec::new();
+        for key in keys {
+            if self.undeletable.contains(key) {
+                failed.push(key.clone());
+            } else {
+                state.objects.remove(key);
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(StoreError(format!(
+                "could not delete {}",
+                failed.join(", ")
+            )))
+        }
     }
 }
 
@@ -434,4 +465,64 @@ fn option_file_is_redacted_in_debug_output() {
         "[client]\npassword=\"s3cret\"\n"
     );
     assert!(!format!("{:?}", request.dump.option_file).contains("s3cret"));
+}
+
+mod retention {
+    use std::num::NonZeroU32;
+
+    use mariadb_backup_aws_core::naming::Prefix;
+
+    use super::*;
+
+    const OLD: [&str; 3] = [
+        "backup/2026-12-01/2026-12-01T01-00-00Z_00000001.sql.zst",
+        "backup/2026-12-02/2026-12-02T01-00-00Z_00000002.sql.zst.age",
+        "backup/2026-12-03/2026-12-03T01-00-00Z_00000003.sql.zst",
+    ];
+    const NEW: &str = "backup/2026-12-04/2026-12-04T01-00-00Z_00000004.sql.zst";
+    const V1: &str = "backup/2026-11-30/2026-11-30_01-00-00_deadbeef.sql.gz";
+
+    fn store_with(keys: &[&str], undeletable: &[&str]) -> FakeStore {
+        let store = FakeStore {
+            undeletable: undeletable.iter().map(|&k| k.to_owned()).collect(),
+            ..FakeStore::default()
+        };
+        store
+            .state()
+            .objects
+            .extend(keys.iter().map(|&k| (k.to_owned(), Vec::new())));
+        store
+    }
+
+    fn remaining(store: &FakeStore) -> Vec<String> {
+        let mut keys: Vec<String> = store.state().objects.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    #[tokio::test]
+    async fn keeps_the_newest_and_leaves_v1_backups_alone() {
+        let store = store_with(&[OLD[0], OLD[1], OLD[2], NEW, V1], &[]);
+        let prefix = Prefix::parse("backup").unwrap();
+
+        let deleted = crate::retention::apply(&store, &prefix, NonZeroU32::new(2).unwrap(), NEW)
+            .await
+            .unwrap();
+
+        assert_eq!(deleted, [OLD[0], OLD[1]]);
+        assert_eq!(remaining(&store), [V1, OLD[2], NEW]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_is_reported() {
+        let store = store_with(&[OLD[0], NEW], &[OLD[0]]);
+        let prefix = Prefix::parse("backup").unwrap();
+
+        let error = crate::retention::apply(&store, &prefix, NonZeroU32::new(1).unwrap(), NEW)
+            .await
+            .unwrap_err();
+
+        assert!(error.0.contains(OLD[0]), "{error}");
+        assert_eq!(remaining(&store), [OLD[0], NEW]);
+    }
 }

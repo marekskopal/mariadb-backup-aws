@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft, for review (all open questions decided 2026-12-18; M0, M1 and M2 done) |
+| Status | Draft, for review (all open questions decided 2026-12-18; M0–M3 done) |
 | Target | v2.0.0, a full rewrite in Rust; nothing carries over from the v1 PHP code base |
 | Date | 2026-12-18 |
 
@@ -195,10 +195,10 @@ Command-line flags are visible to every user on the host, so secrets are never a
 
 | `RETENTION_MODE` | Who deletes | IAM needs `DeleteObject` | Notes |
 |---|---|---|---|
-| `lifecycle` **(default)** | S3 Lifecycle rule (`Expiration: N days` on the prefix) | **No** | The tool only checks at start-up that a matching rule exists (`GetBucketLifecycleConfiguration`) and warns if not. |
-| `count` | The tool, as in v1: keep the newest `RETENTION_COUNT` objects (paginated listing, sorted by `LastModified`) | Yes | For S3-compatible servers without Lifecycle support. Deletes run **only after** a successful upload, never delete the object just uploaded, and only touch keys matching the v2 naming pattern. |
+| `lifecycle` **(default)** | S3 Lifecycle rule (`Expiration: N days` on the prefix) | **No** | Before each backup the tool reads the bucket's rules (`GetBucketLifecycleConfiguration`). It logs the expiration if an enabled rule without tag or size filters covers the prefix, and warns otherwise; it also notes a missing `AbortIncompleteMultipartUpload` rule. Unreadable rules give a warning. The backup never fails because of this check. |
+| `count` | The tool, as in v1: keep the newest `RETENTION_COUNT` v2 backups (paginated listing, ordered by the time in the key, not by `LastModified`; `DeleteObjects` in batches of 1,000) | Yes | For S3-compatible servers without Lifecycle support. Deletes run **only after** a successful upload, never delete the object just uploaded (even if a clock skew makes it look oldest), and only touch keys matching the v2 naming pattern: v1 `.sql.gz` backups and unrelated objects are left alone. A failed delete exits with code `5`; the new backup is stored. |
 
-Optional on top of either mode: **Object Lock** (`S3_OBJECT_LOCK_MODE=GOVERNANCE|COMPLIANCE`, `S3_OBJECT_LOCK_DAYS`). Every uploaded object then gets a retain-until date, so not even the bucket owner's credentials (COMPLIANCE mode) can delete it early. The bucket must have been created with Object Lock enabled.
+Optional on top of either mode: **Object Lock** (`S3_OBJECT_LOCK_MODE=GOVERNANCE|COMPLIANCE`, `S3_OBJECT_LOCK_DAYS`). Every uploaded object then gets a retain-until date, so not even the bucket owner's credentials (COMPLIANCE mode) can delete it early. The bucket must have been created with Object Lock enabled, which also turns on versioning. In a versioned bucket a delete without a version ID only adds a delete marker, so count-mode retention hides locked backups from listings but cannot destroy them (verified end to end). Their data versions stay until the lock expires and a `NoncurrentVersionExpiration` Lifecycle rule removes them, so a lock-enabled bucket needs that rule in either retention mode.
 
 ### 7.2 The "silent stoppage" problem
 
@@ -329,7 +329,7 @@ Cargo workspace
 | Pipeline (fakes) | Commit protocol: abort on non-zero exit, on empty output, on timeout and on a signal; complete only when everything succeeded; backpressure bound |
 | Fuzz (`cargo-fuzz`, `fuzz/`) | `shell_words` (round-trip), `dump_options` (nothing forbidden is ever accepted), `config_toml`, `config_env` (no panics anywhere in validation), `option_quote` (round-trip through a model of MariaDB's reader), `object_key` (only exact self-written keys are recognised). 30 s per target on change, 5 min nightly |
 | Binary (`assert_cmd`) | The real binary starts, parses `--help` and config errors, returns the documented exit codes (the successor of v1's entrypoint test) |
-| End-to-end (`docker compose -f docker-compose.test.yml run --rm e2e`: MariaDB 11.8 + MinIO) | Backup, drop, restore with the `mariadb` client, then compare checksums, routines, triggers, events and views, both unencrypted and post-quantum encrypted; a multipart backup; a failed dump stores nothing and leaves no pending upload; the password canary (`"`, `\`, `'`, `#`, `$()`, backticks, newline, trailing space) through `DB_PASSWORD_FILE`; `If-None-Match` collision; DB TLS verify (the default). Count-mode rotation follows in M3 |
+| End-to-end (`docker compose -f docker-compose.test.yml run --rm e2e`: MariaDB 11.8 + MinIO) | Backup, drop, restore with the `mariadb` client, then compare checksums, routines, triggers, events and views, both unencrypted and post-quantum encrypted; a multipart backup; a failed dump stores nothing and leaves no pending upload; the password canary (`"`, `\`, `'`, `#`, `$()`, backticks, newline, trailing space) through `DB_PASSWORD_FILE`; `If-None-Match` collision; DB TLS verify (the default); count-mode retention keeps the newest own backups and leaves v1 and unrelated objects alone; the Lifecycle check warns without a rule and not with one; Object Lock is applied, and a locked backup survives a retention delete as a version; SSE-KMS. `ExpectedBucketOwner` is not covered: MinIO ignores the header, so only AWS enforces it |
 | Image smoke | The built image runs `--version` and `config check` before it is pushed (keeps v1's `docker-smoke` job) |
 
 Targets: `core` has ~100 % line coverage. A test fails if peak RSS during a 1 GiB synthetic dump exceeds 96 MiB.
@@ -375,7 +375,7 @@ Targets: `core` has ~100 % line coverage. A test fails if peak RSS during a 1 Gi
 | M0 ✅ | Branch `1.x` from the current `main`; workspace skeleton, CI (fmt, clippy, deny, audit, test), release profile, Compose test stack | Green CI on an empty binary |
 | M1 ✅ | Spikes Q3, Q6, Alpine image size and CVE baseline; `core` crate (config, escaping, args, naming) | Unit tests plus fuzz targets running |
 | M2 ✅ | Pipeline: dump → zstd → (optional age) → multipart, commit protocol, signals, timeouts; the `backup` command | E2E: backup, restore and diff; failed dump leaves nothing behind |
-| M3 | Retention (`lifecycle` check, `count`), Object Lock, SSE-KMS, ExpectedBucketOwner | E2E rotation and lock tests |
+| M3 ✅ | Retention (`lifecycle` check, `count`), Object Lock, SSE-KMS, ExpectedBucketOwner | E2E rotation and lock tests |
 | M4 | `run` mode, heartbeat, `list`, `restore`, `keygen`, `config check` | Binary tests for every command and exit code |
 | M5 | Hardened image, cosign, SBOM, provenance, docs (`README`, `MIGRATION.md`, IAM and Lifecycle templates) | Image smoke test; peak RSS test passes |
 | M6 | `2.0.0-rc.1` in staging alongside v1 for 2 weeks, with restore drills | Restored data matches; tag `v2.0.0` |

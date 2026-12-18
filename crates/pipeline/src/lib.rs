@@ -4,6 +4,7 @@
 
 mod backup;
 mod encode;
+pub mod retention;
 pub mod s3;
 pub mod store;
 

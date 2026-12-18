@@ -501,3 +501,230 @@ async fn existing_object_is_never_overwritten() {
         b"first"
     );
 }
+
+/// A fresh bucket for tests that change bucket-wide settings (Lifecycle, Object Lock).
+async fn fresh_bucket(s3: &Client, object_lock: bool) -> String {
+    let bucket = random_name("e2e").replace('_', "-");
+    s3.create_bucket()
+        .bucket(&bucket)
+        .object_lock_enabled_for_bucket(object_lock)
+        .send()
+        .await
+        .unwrap();
+    bucket
+}
+
+async fn put_empty(s3: &Client, bucket: &str, key: &str) {
+    s3.put_object()
+        .bucket(bucket)
+        .key(key)
+        .body(Vec::new().into())
+        .send()
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn count_retention_deletes_only_the_oldest_own_backups() {
+    let Some(env) = Env::load() else { return };
+    let s3 = env.s3().await;
+    let database = random_name("ret");
+    seed(&env, &database, 1);
+    let prefix = random_name("ret");
+    let old: Vec<String> = (1..=3)
+        .map(|day| format!("{prefix}/2026-01-0{day}/2026-01-0{day}T01-00-00Z_0000000{day}.sql.zst"))
+        .collect();
+    let v1 = format!("{prefix}/2026-01-01/2026-01-01_01-00-00_deadbeef.sql.gz");
+    let unrelated = format!("{prefix}/README.txt");
+    for key in old.iter().chain([&v1, &unrelated]) {
+        put_empty(&s3, &env.s3_bucket, key).await;
+    }
+
+    let output = env.backup(
+        &prefix,
+        &[
+            ("DB_DATABASES", &database),
+            ("RETENTION_MODE", "count"),
+            ("RETENTION_COUNT", "2"),
+        ],
+    );
+
+    env.sql(&format!("DROP DATABASE `{database}`"));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("deleted 2 old backup(s)"),
+        "{}",
+        stderr(&output)
+    );
+    let mut remaining = keys(&s3, &env.s3_bucket, &prefix).await;
+    remaining.sort();
+    assert_eq!(remaining.len(), 4, "{remaining:?}");
+    assert!(
+        remaining.contains(&old[2]) && remaining.contains(&v1) && remaining.contains(&unrelated),
+        "{remaining:?}"
+    );
+    assert!(
+        !remaining.contains(&old[0]) && !remaining.contains(&old[1]),
+        "{remaining:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lifecycle_mode_checks_the_bucket_rules() {
+    use aws_sdk_s3::types::{
+        BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule,
+        LifecycleRuleFilter,
+    };
+
+    let Some(env) = Env::load() else { return };
+    let s3 = env.s3().await;
+    let bucket = fresh_bucket(&s3, false).await;
+    let database = random_name("lc");
+    seed(&env, &database, 1);
+    let run = || {
+        env.backup(
+            "prod",
+            &[("S3_BUCKET", &bucket), ("DB_DATABASES", &database)],
+        )
+    };
+
+    let without_rule = run();
+    assert!(without_rule.status.success(), "{}", stderr(&without_rule));
+    assert!(
+        stderr(&without_rule).contains("no enabled S3 Lifecycle rule"),
+        "{}",
+        stderr(&without_rule)
+    );
+
+    let rule = LifecycleRule::builder()
+        .id("expire-backups")
+        .status(ExpirationStatus::Enabled)
+        .filter(LifecycleRuleFilter::builder().prefix("prod/").build())
+        .expiration(LifecycleExpiration::builder().days(35).build())
+        .build()
+        .unwrap();
+    s3.put_bucket_lifecycle_configuration()
+        .bucket(&bucket)
+        .lifecycle_configuration(
+            BucketLifecycleConfiguration::builder()
+                .rules(rule)
+                .build()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+
+    let with_rule = run();
+    env.sql(&format!("DROP DATABASE `{database}`"));
+    assert!(with_rule.status.success(), "{}", stderr(&with_rule));
+    assert!(
+        !stderr(&with_rule).contains("no enabled S3 Lifecycle rule"),
+        "{}",
+        stderr(&with_rule)
+    );
+    assert!(
+        stderr(&with_rule).contains("an S3 Lifecycle rule expires backups"),
+        "{}",
+        stderr(&with_rule)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn object_lock_keeps_backups_even_when_retention_deletes_them() {
+    let Some(env) = Env::load() else { return };
+    let s3 = env.s3().await;
+    let bucket = fresh_bucket(&s3, true).await;
+    let database = random_name("lock");
+    seed(&env, &database, 1);
+    let run = || {
+        env.backup(
+            "locked",
+            &[
+                ("S3_BUCKET", &bucket),
+                ("DB_DATABASES", &database),
+                ("S3_OBJECT_LOCK_MODE", "GOVERNANCE"),
+                ("S3_OBJECT_LOCK_DAYS", "1"),
+                ("RETENTION_MODE", "count"),
+                ("RETENTION_COUNT", "1"),
+            ],
+        )
+    };
+
+    let first = run();
+    assert!(first.status.success(), "{}", stderr(&first));
+    let first_key = keys(&s3, &bucket, "locked").await.pop().unwrap();
+    let head = s3
+        .head_object()
+        .bucket(&bucket)
+        .key(&first_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        head.object_lock_mode()
+            .map(aws_sdk_s3::types::ObjectLockMode::as_str),
+        Some("GOVERNANCE")
+    );
+    assert!(head.object_lock_retain_until_date().is_some());
+
+    // One second later, so the second key sorts after the first.
+    std::thread::sleep(Duration::from_millis(1100));
+    let second = run();
+    env.sql(&format!("DROP DATABASE `{database}`"));
+    assert!(second.status.success(), "{}", stderr(&second));
+
+    // Retention removed the first backup from the listing, but in a locked (versioned)
+    // bucket a delete only adds a delete marker: the locked data version survives, which
+    // is what protects backups from stolen credentials.
+    let listed = keys(&s3, &bucket, "locked").await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(!listed.contains(&first_key));
+    let versions = s3
+        .list_object_versions()
+        .bucket(&bucket)
+        .prefix(&first_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        versions.versions().len(),
+        1,
+        "the locked version of {first_key} must survive"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sse_kms_is_applied() {
+    let Some(env) = Env::load() else { return };
+    let s3 = env.s3().await;
+    let database = random_name("kms");
+    seed(&env, &database, 1);
+    let prefix = random_name("kms");
+
+    // MinIO's built-in KMS key from docker-compose.test.yml.
+    let output = env.backup(
+        &prefix,
+        &[
+            ("DB_DATABASES", &database),
+            ("S3_SSE", "aws:kms"),
+            ("S3_SSE_KMS_KEY_ID", "mariadb-backup-test-key"),
+        ],
+    );
+
+    env.sql(&format!("DROP DATABASE `{database}`"));
+    assert!(output.status.success(), "{}", stderr(&output));
+    let key = keys(&s3, &env.s3_bucket, &prefix).await.pop().unwrap();
+    let head = s3
+        .head_object()
+        .bucket(&env.s3_bucket)
+        .key(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        head.server_side_encryption()
+            .map(aws_sdk_s3::types::ServerSideEncryption::as_str),
+        Some("aws:kms")
+    );
+}

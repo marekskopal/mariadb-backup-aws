@@ -1,13 +1,15 @@
 //! The `backup` command: build the dump command, the object key and the store from the
 //! configuration, run the pipeline, and map the outcome to an exit code (spec §8.2).
 
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use mariadb_backup_aws_core::config::Config;
+use mariadb_backup_aws_core::config::{Config, Retention};
 use mariadb_backup_aws_core::dump::{self, ConnectionSettings, Databases, Tls};
-use mariadb_backup_aws_core::naming;
+use mariadb_backup_aws_core::naming::{self, Prefix};
+use mariadb_backup_aws_core::retention::lifecycle_coverage;
 use mariadb_backup_aws_pipeline::s3::S3Store;
 use mariadb_backup_aws_pipeline::{Backup, BackupError, DumpCommand};
 
@@ -18,6 +20,7 @@ pub const EXIT_INTERNAL: u8 = 1;
 pub const EXIT_CONFIG: u8 = 2;
 pub const EXIT_DUMP: u8 = 3;
 pub const EXIT_UPLOAD: u8 = 4;
+pub const EXIT_RETENTION: u8 = 5;
 pub const EXIT_TIMEOUT: u8 = 6;
 pub const EXIT_SIGINT: u8 = 130;
 pub const EXIT_SIGTERM: u8 = 143;
@@ -41,47 +44,91 @@ pub fn run(loaded: Loaded) -> ExitCode {
 }
 
 async fn backup(loaded: Loaded) -> ExitCode {
-    let Loaded {
-        config,
-        password,
-        recipients,
-    } = loaded;
-    warn_about_weak_settings(&config, recipients.is_some());
+    let request = match prepare(&loaded) {
+        Ok(request) => request,
+        Err(code) => return code,
+    };
+    let config = &loaded.config;
 
-    let recipients = match recipients
+    tracing::info!(key = %request.key, bucket = %config.s3.bucket, encrypted = !request.recipients.is_empty(), "backup started");
+    let started = std::time::Instant::now();
+    let store = Arc::new(S3Store::new(&config.s3).await);
+    if config.retention == Retention::Lifecycle {
+        check_lifecycle(&store, &config.s3.prefix).await;
+    }
+
+    let summary = match mariadb_backup_aws_pipeline::run(
+        Arc::clone(&store),
+        request,
+        shutdown_signal(),
+    )
+    .await
+    {
+        Ok(summary) => summary,
+        Err(error) => {
+            tracing::error!("{error}; nothing was stored");
+            return ExitCode::from(match error {
+                BackupError::Dump(_) => EXIT_DUMP,
+                BackupError::Upload(_) => EXIT_UPLOAD,
+                BackupError::Timeout(_) => EXIT_TIMEOUT,
+                BackupError::Interrupted("SIGINT") => EXIT_SIGINT,
+                BackupError::Interrupted(_) => EXIT_SIGTERM,
+                BackupError::Internal(_) => EXIT_INTERNAL,
+            });
+        }
+    };
+    let stats = summary.stats;
+    tracing::info!(
+        key = %summary.key,
+        dump_bytes = stats.bytes_in,
+        stored_bytes = stats.bytes_out,
+        parts = stats.parts,
+        seconds = started.elapsed().as_secs(),
+        "backup completed"
+    );
+
+    match config.retention {
+        Retention::Count(keep) => prune(&store, &config.s3.prefix, keep, &summary.key).await,
+        Retention::Lifecycle => ExitCode::SUCCESS,
+    }
+}
+
+/// Builds the pipeline request from the configuration; on failure, logs why and returns
+/// the exit code.
+fn prepare(loaded: &Loaded) -> Result<Backup, ExitCode> {
+    let config = &loaded.config;
+    warn_about_weak_settings(config, loaded.recipients.is_some());
+
+    let recipients = loaded
+        .recipients
         .as_deref()
         .map(mariadb_backup_aws_pipeline::parse_recipients)
         .transpose()
-    {
-        Ok(recipients) => recipients.unwrap_or_default(),
-        Err(error) => {
+        .map_err(|error| {
             tracing::error!("{error}");
-            return ExitCode::from(EXIT_CONFIG);
-        }
-    };
+            ExitCode::from(EXIT_CONFIG)
+        })?
+        .unwrap_or_default();
 
-    let option_file = match dump::option_file(&ConnectionSettings {
+    let option_file = dump::option_file(&ConnectionSettings {
         endpoint: &config.db.endpoint,
         user: &config.db.user,
-        password: &password,
+        password: &loaded.password,
         tls: &config.db.tls,
-    }) {
-        Ok(option_file) => option_file,
-        Err(error) => {
-            tracing::error!("{error}");
-            return ExitCode::from(EXIT_CONFIG);
-        }
-    };
+    })
+    .map_err(|error| {
+        tracing::error!("{error}");
+        ExitCode::from(EXIT_CONFIG)
+    })?;
 
     let mut random = [0_u8; 4];
-    if let Err(error) = getrandom::fill(&mut random) {
+    getrandom::fill(&mut random).map_err(|error| {
         tracing::error!(%error, "cannot read random bytes for the object key");
-        return ExitCode::from(EXIT_INTERNAL);
-    }
+        ExitCode::from(EXIT_INTERNAL)
+    })?;
     let encrypted = !recipients.is_empty();
-    let key = naming::object_key(&config.s3.prefix, Timestamp::now(), random, encrypted);
 
-    let request = Backup {
+    Ok(Backup {
         dump: DumpCommand {
             program: "mariadb-dump".into(),
             args: dump::dump_args(&config.db.extra_dump_options, &config.db.databases),
@@ -90,41 +137,64 @@ async fn backup(loaded: Loaded) -> ExitCode {
         },
         recipients,
         compression_level: i32::from(config.compression_level),
-        key,
-        metadata: metadata(&config, encrypted),
+        key: naming::object_key(&config.s3.prefix, Timestamp::now(), random, encrypted),
+        metadata: metadata(config, encrypted),
         part_size: usize::try_from(config.part_size).unwrap_or(usize::MAX),
         concurrency: usize::from(config.upload_concurrency.get()),
         timeout: config.backup_timeout,
-    };
+    })
+}
 
-    tracing::info!(key = %request.key, bucket = %config.s3.bucket, encrypted, "backup started");
-    let started = std::time::Instant::now();
-    let store = Arc::new(S3Store::new(&config.s3).await);
-
-    match mariadb_backup_aws_pipeline::run(store, request, shutdown_signal()).await {
-        Ok(summary) => {
-            let stats = summary.stats;
-            tracing::info!(
-                key = %summary.key,
-                dump_bytes = stats.bytes_in,
-                stored_bytes = stats.bytes_out,
-                parts = stats.parts,
-                seconds = started.elapsed().as_secs(),
-                "backup completed"
-            );
+/// Count-based retention after a stored backup. A failure exits with 5: the new backup
+/// is stored, but old ones may remain.
+async fn prune(
+    store: &S3Store,
+    prefix: &Prefix,
+    keep: NonZeroU32,
+    just_uploaded: &str,
+) -> ExitCode {
+    match mariadb_backup_aws_pipeline::retention::apply(store, prefix, keep, just_uploaded).await {
+        Ok(deleted) => {
+            tracing::info!(keep, deleted = ?deleted, "retention: deleted {} old backup(s)", deleted.len());
             ExitCode::SUCCESS
         }
         Err(error) => {
-            tracing::error!("{error}; nothing was stored");
-            ExitCode::from(match error {
-                BackupError::Dump(_) => EXIT_DUMP,
-                BackupError::Upload(_) => EXIT_UPLOAD,
-                BackupError::Timeout(_) => EXIT_TIMEOUT,
-                BackupError::Interrupted("SIGINT") => EXIT_SIGINT,
-                BackupError::Interrupted(_) => EXIT_SIGTERM,
-                BackupError::Internal(_) => EXIT_INTERNAL,
-            })
+            tracing::error!(%error, "retention failed; the new backup IS stored, but old backups were not all removed");
+            ExitCode::from(EXIT_RETENTION)
         }
+    }
+}
+
+/// With `RETENTION_MODE=lifecycle` the tool deletes nothing, so it checks that a
+/// Lifecycle rule does (spec §7.1). Never fails the backup.
+async fn check_lifecycle(store: &S3Store, prefix: &Prefix) {
+    let rules = match store.lifecycle_rules().await {
+        Ok(rules) => rules.unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "cannot read the bucket's Lifecycle configuration, so retention is unverified; \
+                 grant s3:GetLifecycleConfiguration"
+            );
+            return;
+        }
+    };
+
+    let coverage = lifecycle_coverage(&rules, prefix);
+    if let Some(days) = coverage.expiration_days {
+        tracing::info!(days, prefix = %prefix.list_prefix(), "retention: an S3 Lifecycle rule expires backups");
+    } else {
+        tracing::warn!(
+            prefix = %prefix.list_prefix(),
+            "retention: no enabled S3 Lifecycle rule expires objects under this prefix, so old \
+             backups are never removed; add an Expiration rule or set RETENTION_MODE=count"
+        );
+    }
+    if !coverage.aborts_incomplete_uploads {
+        tracing::info!(
+            "no AbortIncompleteMultipartUpload Lifecycle rule covers the prefix; parts of an \
+             upload whose abort failed (e.g. after a crash) would stay until removed by hand"
+        );
     }
 }
 
