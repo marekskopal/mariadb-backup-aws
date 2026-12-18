@@ -3,7 +3,7 @@
 #
 #   cargo +nightly fuzz run <target> -- -max_total_time=60
 #
-# Targets: shell_words, dump_options, config_toml, config_env, option_quote, object_key.
+# Targets: shell_words, dump_options, config_toml, config_env, option_quote, object_key, schedule.
 
 [package]
 name = "mariadb-backup-aws-fuzz"
@@ -59,6 +59,13 @@ bench = false
 [[bin]]
 name = "object_key"
 path = "fuzz_targets/object_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schedule"
+path = "fuzz_targets/schedule.rs"
 test = false
 doc = false
 bench = false

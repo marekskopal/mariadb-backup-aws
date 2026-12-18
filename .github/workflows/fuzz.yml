@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [shell_words, dump_options, config_toml, config_env, option_quote, object_key]
+        target: [shell_words, dump_options, config_toml, config_env, option_quote, object_key, schedule]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

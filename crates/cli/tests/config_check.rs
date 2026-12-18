@@ -15,7 +15,7 @@ const VALID: &[(&str, &str)] = &[
 
 fn check(args: &[&str], env: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_mariadb-backup-aws"))
-        .args(["config", "check"])
+        .args(["config", "check", "--offline"])
         .args(args)
         .env_clear()
         .envs(env.iter().copied())

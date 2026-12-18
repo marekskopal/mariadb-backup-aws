@@ -116,6 +116,64 @@ impl S3Store {
     }
 }
 
+impl S3Store {
+    /// Every object under `prefix` with its size in bytes.
+    pub async fn list_objects(&self, prefix: &str) -> Result<Vec<(String, i64)>, StoreError> {
+        let mut pages = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .set_expected_bucket_owner(self.expected_bucket_owner.clone())
+            .into_paginator()
+            .send();
+
+        let mut objects = Vec::new();
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(error)?;
+            objects.extend(
+                page.contents().iter().filter_map(|object| {
+                    Some((object.key()?.to_owned(), object.size().unwrap_or(0)))
+                }),
+            );
+        }
+        Ok(objects)
+    }
+
+    /// Starts downloading an object.
+    pub async fn download(&self, key: &str) -> Result<ByteStream, StoreError> {
+        let output = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .set_expected_bucket_owner(self.expected_bucket_owner.clone())
+            .send()
+            .await
+            .map_err(error)?;
+        Ok(output.body)
+    }
+
+    /// Checks that the bucket exists and is reachable with these credentials.
+    pub async fn check_bucket(&self) -> Result<(), StoreError> {
+        self.client
+            .head_bucket()
+            .bucket(&self.bucket)
+            .set_expected_bucket_owner(self.expected_bucket_owner.clone())
+            .send()
+            .await
+            .map_err(error)?;
+        Ok(())
+    }
+
+    /// Checks the upload permissions without leaving anything behind: starts a
+    /// multipart upload with the configured encryption and lock settings, then aborts it.
+    pub async fn check_upload(&self, key: &str) -> Result<(), StoreError> {
+        let upload_id = self.create_upload(key, &[]).await?;
+        self.abort_upload(key, &upload_id).await
+    }
+}
+
 /// `DeleteObjects` takes at most 1,000 keys per request.
 const DELETE_BATCH: usize = 1_000;
 

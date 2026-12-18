@@ -135,9 +135,15 @@ impl Env {
 
     /// The binary with a clean environment pointing at the test servers.
     fn backup(&self, prefix: &str, extra: &[(&str, &str)]) -> Output {
+        self.command(&["backup"], prefix, extra).output().unwrap()
+    }
+
+    /// The binary with `args`, a clean environment pointing at the test servers, and
+    /// `extra` on top (an empty value removes a variable).
+    fn command(&self, args: &[&str], prefix: &str, extra: &[(&str, &str)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mariadb-backup-aws"));
         command
-            .arg("backup")
+            .args(args)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .envs([
@@ -154,6 +160,8 @@ impl Env {
                 ("AWS_SECRET_ACCESS_KEY", &self.s3_secret),
                 ("AWS_EC2_METADATA_DISABLED", "true"),
                 ("LOG_LEVEL", "debug"),
+                // The e2e container runs as root; the refusal itself is tested below.
+                ("ALLOW_ROOT", "true"),
             ]);
         for (name, value) in extra {
             if value.is_empty() {
@@ -162,7 +170,7 @@ impl Env {
                 command.env(name, value);
             }
         }
-        command.output().unwrap()
+        command
     }
 }
 
@@ -259,10 +267,13 @@ fn decode(object: &[u8], identity: Option<&dyn age::Identity>) -> Vec<u8> {
     zstd::decode_all(compressed.as_slice()).unwrap()
 }
 
-/// Backs up a seeded database, drops it, restores the dump and compares.
+/// Backs up a seeded database, drops it, restores the dump and compares. The dump is
+/// decoded in the test and also restored with the binary's `restore latest`, whose
+/// output must be identical. `identity_file` holds the private key for encrypted runs.
 async fn round_trip(
     extra: &[(&str, &str)],
     identity: Option<&dyn age::Identity>,
+    identity_file: Option<&str>,
     random_rows: u32,
 ) -> (Vec<u8>, Client, String, String) {
     let env = Env::load().unwrap();
@@ -289,6 +300,24 @@ async fn round_trip(
 
     let object = download(&s3, &env.s3_bucket, &key).await;
     let dump = decode(&object, identity);
+    let restored_file = std::env::temp_dir().join(random_name("restore"));
+    let restored_path = restored_file.to_str().unwrap();
+    let mut restore_args = vec!["restore", "latest", "-o", restored_path];
+    if let Some(file) = identity_file {
+        restore_args.extend(["--identity", file]);
+    }
+    let restored = env.command(&restore_args, &prefix, &[]).output().unwrap();
+    assert!(
+        restored.status.success(),
+        "restore failed:\n{}",
+        stderr(&restored)
+    );
+    assert_eq!(
+        std::fs::read(&restored_file).unwrap(),
+        dump,
+        "`restore` output differs"
+    );
+    std::fs::remove_file(&restored_file).unwrap();
     let text = String::from_utf8_lossy(&dump);
     assert!(
         text.contains(&format!(
@@ -315,7 +344,7 @@ async fn backup_restores_to_identical_data() {
         return;
     }
 
-    let (object, s3, bucket, key) = round_trip(&[], None, 50).await;
+    let (object, s3, bucket, key) = round_trip(&[], None, None, 50).await;
 
     assert!(object.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]), "zstd magic");
     let head = s3
@@ -347,13 +376,24 @@ async fn encrypted_backup_restores_with_the_private_key() {
     }
     let identity = age::pq::Identity::generate();
     let recipient = identity.to_public().to_string();
+    let identity_file = std::env::temp_dir().join(random_name("identity"));
+    std::fs::write(
+        &identity_file,
+        format!(
+            "# test key\n{}\n",
+            secrecy::ExposeSecret::expose_secret(&identity.to_string())
+        ),
+    )
+    .unwrap();
 
     let (object, ..) = round_trip(
         &[("ENCRYPTION", "age"), ("AGE_RECIPIENTS", &recipient)],
         Some(&identity),
+        identity_file.to_str(),
         50,
     )
     .await;
+    std::fs::remove_file(&identity_file).unwrap();
 
     assert!(
         object.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519"),
@@ -368,7 +408,7 @@ async fn large_backup_is_uploaded_in_several_parts() {
     }
 
     // ~12 MiB of random rows, hex-encoded by --hex-blob, against 5 MiB parts.
-    let (_, s3, bucket, key) = round_trip(&[("PART_SIZE", "5MiB")], None, 12_000).await;
+    let (_, s3, bucket, key) = round_trip(&[("PART_SIZE", "5MiB")], None, None, 12_000).await;
 
     let head = s3
         .head_object()
@@ -726,5 +766,207 @@ async fn sse_kms_is_applied() {
         head.server_side_encryption()
             .map(aws_sdk_s3::types::ServerSideEncryption::as_str),
         Some("aws:kms")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_with_the_wrong_key_fails_and_leaves_no_file() {
+    let Some(env) = Env::load() else { return };
+    env.s3().await;
+    let database = random_name("wk");
+    seed(&env, &database, 1);
+    let prefix = random_name("wk");
+    let right = age::pq::Identity::generate();
+    let recipient = right.to_public().to_string();
+    let output = env.backup(
+        &prefix,
+        &[
+            ("DB_DATABASES", &database),
+            ("ENCRYPTION", "age"),
+            ("AGE_RECIPIENTS", &recipient),
+        ],
+    );
+    env.sql(&format!("DROP DATABASE `{database}`"));
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let wrong_file = std::env::temp_dir().join(random_name("wrong"));
+    let wrong = age::pq::Identity::generate();
+    std::fs::write(
+        &wrong_file,
+        secrecy::ExposeSecret::expose_secret(&wrong.to_string()),
+    )
+    .unwrap();
+    let target = std::env::temp_dir().join(random_name("out"));
+    let restore = env
+        .command(
+            &[
+                "restore",
+                "latest",
+                "-o",
+                target.to_str().unwrap(),
+                "--identity",
+                wrong_file.to_str().unwrap(),
+            ],
+            &prefix,
+            &[],
+        )
+        .output()
+        .unwrap();
+    let without_key = env
+        .command(&["restore", "latest"], &prefix, &[])
+        .stdout(Stdio::piped())
+        .output()
+        .unwrap();
+    std::fs::remove_file(&wrong_file).unwrap();
+
+    assert_eq!(restore.status.code(), Some(7), "{}", stderr(&restore));
+    assert!(
+        !target.exists(),
+        "a failed restore must not leave a partial dump"
+    );
+    assert_eq!(
+        without_key.status.code(),
+        Some(7),
+        "{}",
+        stderr(&without_key)
+    );
+    assert!(
+        stderr(&without_key).contains("--identity"),
+        "{}",
+        stderr(&without_key)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn list_shows_the_backups() {
+    let Some(env) = Env::load() else { return };
+    let s3 = env.s3().await;
+    let database = random_name("ls");
+    seed(&env, &database, 1);
+    let prefix = random_name("ls");
+    let output = env.backup(&prefix, &[("DB_DATABASES", &database)]);
+    env.sql(&format!("DROP DATABASE `{database}`"));
+    assert!(output.status.success(), "{}", stderr(&output));
+    put_empty(&s3, &env.s3_bucket, &format!("{prefix}/README.txt")).await;
+
+    let listed = env.command(&["list"], &prefix, &[]).output().unwrap();
+
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let key = keys(&s3, &env.s3_bucket, &prefix)
+        .await
+        .into_iter()
+        .find(|k| k.ends_with(".sql.zst"))
+        .unwrap();
+    assert!(stdout.contains(&key), "{stdout}");
+    assert!(!stdout.contains("README"), "{stdout}");
+    assert!(
+        stderr(&listed).contains("1 backup(s)") && stderr(&listed).contains("1 other object(s)"),
+        "{}",
+        stderr(&listed)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_check_reaches_the_database_and_the_bucket() {
+    let Some(env) = Env::load() else { return };
+    let s3 = env.s3().await;
+    let prefix = random_name("cc");
+
+    let ok = env
+        .command(&["config", "check"], &prefix, &[])
+        .output()
+        .unwrap();
+    let wrong = env
+        .command(&["config", "check"], &prefix, &[("DB_PASSWORD", "wrong")])
+        .output()
+        .unwrap();
+
+    let ok_out = String::from_utf8_lossy(&ok.stdout);
+    assert!(ok.status.success(), "{ok_out}\n{}", stderr(&ok));
+    for line in ["database     ok", "bucket       ok", "upload       ok"] {
+        assert!(ok_out.contains(line), "missing {line:?}:\n{ok_out}");
+    }
+    assert_eq!(
+        pending_uploads(&s3, &env.s3_bucket, &prefix).await,
+        0,
+        "the test upload must be aborted"
+    );
+    assert_eq!(
+        wrong.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&wrong.stdout)
+    );
+    assert!(String::from_utf8_lossy(&wrong.stdout).contains("Access denied"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_mode_backs_up_on_start_and_stops_on_sigterm() {
+    use std::io::{BufRead, BufReader};
+
+    let Some(env) = Env::load() else { return };
+    let s3 = env.s3().await;
+    let database = random_name("run");
+    seed(&env, &database, 1);
+    let prefix = random_name("run");
+    let mut child = env
+        .command(
+            &["run", "--run-on-start"],
+            &prefix,
+            &[
+                ("DB_DATABASES", &database),
+                ("BACKUP_SCHEDULE", "0 0 1 1 *"),
+                ("LOG_LEVEL", "info"),
+            ],
+        )
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until the first backup finished and the scheduler sleeps until next year.
+    let mut log = String::new();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    while let Some(Ok(line)) = lines.next() {
+        log.push_str(&line);
+        log.push('\n');
+        if line.contains("next backup") {
+            break;
+        }
+    }
+    let term = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    let status = child.wait().unwrap();
+    env.sql(&format!("DROP DATABASE `{database}`"));
+
+    assert!(term.success());
+    assert!(log.contains("backup completed"), "{log}");
+    assert!(log.contains("next=2027-01-01T00:00:00Z"), "{log}");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "a scheduler stopped between runs exits 0\n{log}"
+    );
+    assert_eq!(keys(&s3, &env.s3_bucket, &prefix).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_refuses_to_run_as_root() {
+    let Some(env) = Env::load() else { return };
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() != "0" {
+        eprintln!("skipping: not running as root");
+        return;
+    }
+
+    let output = env.backup(&random_name("root"), &[("ALLOW_ROOT", "")]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("refusing to run as root"),
+        "{}",
+        stderr(&output)
     );
 }

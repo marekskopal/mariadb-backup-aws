@@ -19,7 +19,17 @@ mariadb-backup-aws-pipeline = { path = "crates/pipeline" }
 age = { version = "0.13", default-features = false }
 aws-config = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+bytes = "1"
 getrandom = "0.4"
+# The heartbeat client: the same hyper/rustls stack, with the same features, that the AWS
+# SDK already uses, so it adds no crates.
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "tls12", "rustls-native-certs"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustix = { version = "1", default-features = false, features = ["std", "process", "fs"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "process", "io-util", "time", "signal", "sync"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std", "ansi"] }

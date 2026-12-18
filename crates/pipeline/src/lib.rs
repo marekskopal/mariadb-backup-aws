@@ -3,7 +3,9 @@
 //! completes an upload only after a successful dump (spec §5).
 
 mod backup;
+pub mod check;
 mod encode;
+pub mod restore;
 pub mod retention;
 pub mod s3;
 pub mod store;

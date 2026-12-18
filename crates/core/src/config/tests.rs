@@ -325,3 +325,27 @@ fn debug_output_never_shows_the_password() {
     let config = config(&[]).unwrap();
     assert!(!format!("{config:?}").contains("secret"));
 }
+
+#[test]
+fn schedules_are_validated() {
+    assert_eq!(
+        config(&[("BACKUP_SCHEDULE", "0 1 * * *")])
+            .unwrap()
+            .schedule
+            .unwrap()
+            .as_str(),
+        "0 1 * * *"
+    );
+    assert!(error(&[("BACKUP_SCHEDULE", "0 25 * * *")]).starts_with("BACKUP_SCHEDULE "));
+}
+
+#[test]
+fn storage_config_needs_no_database_settings() {
+    let storage = StorageConfig::from_layer(&layer(&[
+        ("S3_BUCKET", "my-backups"),
+        ("S3_PREFIX", "prod"),
+    ]))
+    .unwrap();
+    assert_eq!(storage.s3.prefix.as_str(), "prod");
+    assert!(StorageConfig::from_layer(&layer(&[])).is_err());
+}

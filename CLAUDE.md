@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## State of the repository
 
-`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). **M0–M3 are done** (skeleton, CI, image; `core`, `config check`, fuzzing; the pipeline and the `backup` command; retention, Object Lock, SSE-KMS; all tested end to end); next is M4: `run` mode, heartbeat, `list`, `restore`, `keygen` and connectivity checks in `config check`.
+`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). **M0–M4 are done**: every command in spec §4.1 works and is tested end to end. Next is M5: the hardened image (minimal runtime stage, signing, SBOM, provenance), the v2 README, `MIGRATION.md`, IAM and Lifecycle templates, and the peak-memory test.
 
 v1 (PHP) lives on the **`1.x`** branch, which receives security fixes only. Do not port PHP code; port the lessons recorded below and in the spec.
 
@@ -46,7 +46,7 @@ Cargo workspace (spec §9):
 
 - `crates/core` (`mariadb-backup-aws-core`): pure logic, no I/O. `config` (keys, layers, validation into a typed `Config`), `dump` (option allowlist, shell-word splitting, args, option file and its quoting), `naming` (object keys), `values` (durations, sizes).
 - `crates/pipeline` (`mariadb-backup-aws-pipeline`): `backup.rs` runs the `mariadb-dump` child (option file on its stdin, environment cleared except `PATH`), `encode.rs` compresses, encrypts and cuts parts on its own thread, sending them over a capacity-1 channel (the backpressure), and `store.rs`/`s3.rs` upload them. Commit protocol: the upload is completed only after `mariadb-dump` exits 0 with non-empty output; every other outcome aborts it. `tests.rs` covers each branch with `/bin/sh` scripts against an in-memory store.
-- `crates/cli` (package and binary `mariadb-backup-aws`): clap, config loading with file reads (`settings.rs`), logging, signals, scheduler, exit codes (spec §8.2). Keep it thin.
+- `crates/cli` (package and binary `mariadb-backup-aws`): one module per command (`backup.rs` for `backup` and `run`, `restore.rs`, `list.rs`, `keygen.rs`, `check.rs` for `config check`), plus `settings.rs` (config loading and file reads), `heartbeat.rs`, `shutdown.rs` (signals), `hardening.rs` (umask, no core dumps, root refusal) and `logging.rs`. Exit codes are constants in `backup.rs` (spec §8.2). `core::schedule` is the cron parser for `run`.
 
 ## Rules
 
@@ -64,6 +64,7 @@ Cargo workspace (spec §9):
 
 ## Testing
 
+- The e2e container runs as root, so the suite passes `ALLOW_ROOT=true`; `backup_refuses_to_run_as_root` checks the refusal itself.
 - `crates/cli/tests/binary.rs` runs the **real binary** in a subprocess. Keep it: v0.3.1 and v1.0.0 shipped an entrypoint that died on every invocation while every library-level test stayed green. CI's `docker-smoke` job does the same against the built image.
 - The end-to-end suite (from M2) must keep v1's production canaries: a failed dump uploads nothing (v0.2.0 uploaded an empty gzip and rotated good backups out); count-mode rotation deletes only the oldest surplus; a DB password containing `"`, `\`, `#` and a trailing space survives option-file quoting.
 - `docker-compose.test.yml` gives MinIO a `MINIO_KMS_SECRET_KEY`; without it MinIO rejects the SSE header the uploader sends.

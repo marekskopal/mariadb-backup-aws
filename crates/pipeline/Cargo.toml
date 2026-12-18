@@ -11,6 +11,7 @@ publish.workspace = true
 age.workspace = true
 aws-config.workspace = true
 aws-sdk-s3.workspace = true
+bytes.workspace = true
 mariadb-backup-aws-core.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true

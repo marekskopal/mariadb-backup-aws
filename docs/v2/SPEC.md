@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft, for review (all open questions decided 2026-12-18; M0–M3 done) |
+| Status | Draft, for review (all open questions decided 2026-12-18; M0–M4 done) |
 | Target | v2.0.0, a full rewrite in Rust; nothing carries over from the v1 PHP code base |
 | Date | 2026-12-18 |
 
@@ -62,8 +62,9 @@
 | Secrets | `secrecy`, `zeroize` | Redacted `Debug`, wiped on drop |
 | Logging | `tracing` + `tracing-subscriber` (text or JSON) | |
 | Errors | `thiserror` (library part), `anyhow` only in `main` | |
-| Scheduling | `croner` or `cron` crate | Built-in schedule mode, so supercronic and supervisord are no longer needed |
-| Heartbeat HTTP | `hyper-util` + `hyper-rustls` | Already in the AWS SDK's dependency tree: **0 extra crates**, against 5 for `reqwest` or `ureq` (measured in M1, Q6) |
+| Scheduling | Own 5-field cron parser in `core::schedule` (UTC; `*`, lists, ranges, steps, `@daily`-style aliases) | The cron crates depend on `chrono`; this one needs only `jiff`, rejects schedules that never fire, and is fuzzed. Built-in schedule mode replaces supercronic and supervisord |
+| Heartbeat HTTP | `hyper-util` + `hyper-rustls`, with the aws-lc provider and native roots | Already in the AWS SDK's dependency tree with the same features: **0 extra crates**, against 5 for `reqwest` or `ureq` (measured in M1, Q6) |
+| Process hardening | `rustix` | `umask`, `setrlimit`, `prctl` and `geteuid` without `unsafe`; the only crate M4 added (with two helpers) |
 | Time | `jiff` 1.x | |
 
 ---
@@ -74,16 +75,19 @@
 
 ```
 mariadb-backup-aws backup            # one-shot backup (default for cron / k8s CronJob / ECS scheduled task)
-mariadb-backup-aws run               # long-running: performs `backup` on BACKUP_SCHEDULE (cron expr), single process
+mariadb-backup-aws run [--run-on-start]
+                                     # long-running: performs `backup` on BACKUP_SCHEDULE (UTC), single process; the image's default
 mariadb-backup-aws list              # list backups under the prefix (key, size, date)
-mariadb-backup-aws restore <key|latest> [--identity FILE] [-o FILE|-]
+mariadb-backup-aws restore <key|latest> [--identity FILE] [-o FILE|-]   # never overwrites FILE; refuses a terminal
                                      # download → decrypt → decompress → stdout/file (needs the private key for encrypted backups)
-mariadb-backup-aws keygen            # print a fresh post-quantum age key pair (the private key must be stored offline)
-mariadb-backup-aws config check      # validate config + connectivity (DB login, bucket access) without dumping
+mariadb-backup-aws keygen [-o FILE]  # print a fresh post-quantum age key pair, `age-keygen -pq` format (FILE: mode 0600, never overwritten)
+mariadb-backup-aws config check [--offline]
+                                     # validate config, then log in with mariadb-dump (no data), HeadBucket, start and
+                                     # abort a test multipart upload (proves PutObject + SSE/lock settings), check retention
 mariadb-backup-aws --version
 ```
 
-`restore` runs on an operator's machine, never on the backup host: it needs `s3:GetObject`, which the backup host's credentials do not have, and for encrypted backups the private key, which must never live where backups are made. It detects encryption from the object metadata and the `.age` suffix.
+`restore` runs on an operator's machine, never on the backup host: it needs `s3:GetObject`, which the backup host's credentials do not have, and for encrypted backups the private key, which must never live where backups are made. It detects encryption from the age header bytes, not the key name, and decrypts and decompresses on a separate thread fed by the download, so memory stays small. It needs only storage settings: `list` and `restore` validate `S3_*`, `AWS_REGION` and logging, and ignore database settings. A failed restore deletes its partial output file. Exit codes: 0, 2 (configuration, identity file, or existing output file), 4 (listing or download), 7 (the data cannot be decoded: wrong or missing key, corruption, not a backup).
 
 ### 4.2 Dump scope (same as v1)
 
@@ -182,9 +186,9 @@ Command-line flags are visible to every user on the host, so secrets are never a
 
 - `#![forbid(unsafe_code)]` in all first-party crates.
 - No core dumps (`prctl(PR_SET_DUMPABLE, 0)` and `RLIMIT_CORE=0`), applied through a vetted crate (`rustix`), not hand-written FFI.
-- Starting as root is refused unless `ALLOW_ROOT=true`.
+- `backup` and `run` refuse to start as root (effective UID 0) unless `ALLOW_ROOT=true`; the image runs as UID 65532.
 - `umask 077` at start-up.
-- The child gets an explicitly built, minimal environment: only `PATH`, `LANG` and `TZ`, nothing else inherited. In particular, `AWS_*` and `DB_PASSWORD` are not passed to `mariadb-dump`.
+- The child gets an explicitly built, minimal environment: only `PATH`, nothing else inherited. In particular, `AWS_*` and `DB_PASSWORD` are not passed to `mariadb-dump`.
 - Logs never contain secrets (`SecretString` redacts them), and object keys are logged without bucket credentials.
 
 ---
@@ -273,18 +277,22 @@ The config file is a flat TOML table whose keys are the environment names in low
 | 3 | Dump failed (nothing uploaded) |
 | 4 | Upload failed (upload aborted) |
 | 6 | Timed out (`BACKUP_TIMEOUT`; upload aborted) |
+| 7 | `restore` could not decode the backup (wrong or missing key, corrupt data) |
 | 5 | Retention step failed (the backup itself **is** stored) |
 | 130 / 143 | Interrupted (SIGINT / SIGTERM) |
 
 ### 8.3 Heartbeat
 
-When `HEARTBEAT_URL` is set (a healthchecks.io / Uptime Kuma style URL), the tool sends `GET {url}/start` before the run, `GET {url}` on success and `GET {url}/fail` on failure. A failed heartbeat request is logged but never fails the backup itself. In `run` mode, a missed schedule is therefore detected by the external monitor.
+When `HEARTBEAT_URL` is set (a healthchecks.io / Uptime Kuma style URL, https only), the tool sends `GET {url}/start` before the run, `GET {url}` on success and `GET {url}/fail` on any non-zero outcome, retention failures included. Each request has a 10 s timeout. A failed heartbeat request is logged but never fails the backup itself. In `run` mode, a missed schedule is therefore detected by the external monitor.
 
 ### 8.4 `run` mode
 
-- Single process, no supervisord or crond. It runs as PID 1 in the container, with correct signal handling and reaping of child processes.
-- Runs never overlap: if the previous run is still going, the tick is skipped and logged.
-- Optional `--run-on-start`.
+- Single process, no supervisord or crond. It runs as PID 1 in the container and handles SIGINT/SIGTERM itself; its only children are the `mariadb-dump` processes it waits for.
+- Runs never overlap: the next run is computed after the previous one finished, so a run that overran a slot skips it instead of queueing.
+- The scheduler sleeps in steps of at most a minute against the wall clock, so a suspended host or a clock change delays a run by at most a minute.
+- A signal while idle exits 0; a signal during a backup aborts it (nothing stored) and exits 130/143.
+- Optional `--run-on-start`. Configuration, including `DB_PASSWORD_FILE`, is read once at start; restart the process after rotating a secret.
+- The image's default command is `run`, with `BACKUP_SCHEDULE="0 1 * * *"` (daily at 01:00 UTC, like v1).
 
 ---
 
@@ -376,6 +384,6 @@ Targets: `core` has ~100 % line coverage. A test fails if peak RSS during a 1 Gi
 | M1 ✅ | Spikes Q3, Q6, Alpine image size and CVE baseline; `core` crate (config, escaping, args, naming) | Unit tests plus fuzz targets running |
 | M2 ✅ | Pipeline: dump → zstd → (optional age) → multipart, commit protocol, signals, timeouts; the `backup` command | E2E: backup, restore and diff; failed dump leaves nothing behind |
 | M3 ✅ | Retention (`lifecycle` check, `count`), Object Lock, SSE-KMS, ExpectedBucketOwner | E2E rotation and lock tests |
-| M4 | `run` mode, heartbeat, `list`, `restore`, `keygen`, `config check` | Binary tests for every command and exit code |
+| M4 ✅ | `run` mode, heartbeat, `list`, `restore`, `keygen`, `config check`, process hardening | Binary tests for every command and exit code |
 | M5 | Hardened image, cosign, SBOM, provenance, docs (`README`, `MIGRATION.md`, IAM and Lifecycle templates) | Image smoke test; peak RSS test passes |
 | M6 | `2.0.0-rc.1` in staging alongside v1 for 2 weeks, with restore drills | Restored data matches; tag `v2.0.0` |

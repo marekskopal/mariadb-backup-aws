@@ -18,6 +18,7 @@ use secrecy::SecretString;
 pub use self::key::{Key, Layer};
 use crate::dump::{self, Databases, DumpOption, Endpoint, Tls};
 use crate::naming::Prefix;
+use crate::schedule::Schedule;
 use crate::values::{parse_bool, parse_bounded, parse_duration, parse_size};
 
 /// A configuration problem, naming the setting it concerns.
@@ -154,8 +155,8 @@ pub struct Config {
     pub part_size: u64,
     pub upload_concurrency: NonZeroU8,
     pub retention: Retention,
-    /// Cron expression for `run`; validated when the scheduler is built.
-    pub schedule: Option<String>,
+    /// Schedule for `run` (UTC).
+    pub schedule: Option<Schedule>,
     pub backup_timeout: Duration,
     pub metadata_databases: bool,
     pub heartbeat_url: Option<String>,
@@ -191,26 +192,56 @@ impl Config {
                     .and_then(|n| NonZeroU8::new(n).ok_or_else(|| "must be at least 1".to_owned()))
             })?,
             retention: retention(&v)?,
-            schedule: v.get(Key::BackupSchedule).map(|s| s.trim().to_owned()),
+            schedule: v.optional(Key::BackupSchedule, Schedule::parse)?,
             backup_timeout: v.parse(Key::BackupTimeout, "6h", parse_duration)?,
             metadata_databases: v.parse(Key::BackupMetadataDatabases, "false", parse_bool)?,
             heartbeat_url: v.optional(Key::HeartbeatUrl, |s| https_url(s, false))?,
-            log_format: v.parse(Key::LogFormat, "text", |s| match s.trim() {
-                "text" => Ok(LogFormat::Text),
-                "json" => Ok(LogFormat::Json),
-                _ => Err("must be text or json".to_owned()),
-            })?,
-            log_level: v.parse(Key::LogLevel, "info", |s| match s.trim() {
-                "error" => Ok(LogLevel::Error),
-                "warn" => Ok(LogLevel::Warn),
-                "info" => Ok(LogLevel::Info),
-                "debug" => Ok(LogLevel::Debug),
-                "trace" => Ok(LogLevel::Trace),
-                _ => Err("must be error, warn, info, debug or trace".to_owned()),
-            })?,
+            log_format: log_format(&v)?,
+            log_level: log_level(&v)?,
             allow_root: v.parse(Key::AllowRoot, "false", parse_bool)?,
         })
     }
+}
+
+/// The settings `list` and `restore` need: storage and logging only. They run on an
+/// operator's machine, which has no database settings.
+#[derive(Clone, Debug)]
+pub struct StorageConfig {
+    pub s3: S3Config,
+    pub log_format: LogFormat,
+    pub log_level: LogLevel,
+}
+
+impl StorageConfig {
+    /// Validates only the storage and logging settings; database and backup settings
+    /// are ignored.
+    pub fn from_layer(layer: &Layer) -> Result<Self, ConfigError> {
+        let v = Values(layer);
+        Ok(Self {
+            s3: s3_config(&v)?,
+            log_format: log_format(&v)?,
+            log_level: log_level(&v)?,
+        })
+    }
+}
+
+fn log_format(v: &Values<'_>) -> Result<LogFormat, ConfigError> {
+    v.parse(Key::LogFormat, "text", |s| match s.trim() {
+        "text" => Ok(LogFormat::Text),
+        "json" => Ok(LogFormat::Json),
+        _ => Err("must be text or json".to_owned()),
+    })
+}
+
+fn log_level(v: &Values<'_>) -> Result<LogLevel, ConfigError> {
+    v.parse(Key::LogLevel, "info", |s| match s.trim() {
+        "error" => Ok(LogLevel::Error),
+        "warn" => Ok(LogLevel::Warn),
+        "info" => Ok(LogLevel::Info),
+        "debug" => Ok(LogLevel::Debug),
+        "trace" => Ok(LogLevel::Trace),
+        _ => Err("must be error, warn, info, debug or trace".to_owned()),
+    })
 }
 
 /// Typed access to a merged layer.

@@ -526,3 +526,103 @@ mod retention {
         assert_eq!(remaining(&store), [OLD[0], NEW]);
     }
 }
+
+mod restore {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use aws_sdk_s3::primitives::ByteStream;
+
+    use crate::restore::{RestoreError, decode};
+
+    /// A `Write` the test can read back after the decoder thread is done.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn compressed(text: &[u8]) -> Vec<u8> {
+        zstd::encode_all(text, 3).unwrap()
+    }
+
+    fn encrypted(data: &[u8], identity: &age::pq::Identity) -> Vec<u8> {
+        let recipient = identity.to_public();
+        let encryptor =
+            age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+                .unwrap();
+        let mut out = Vec::new();
+        let mut writer = encryptor.wrap_output(&mut out).unwrap();
+        writer.write_all(data).unwrap();
+        writer.finish().unwrap();
+        out
+    }
+
+    async fn restore(
+        object: Vec<u8>,
+        identities: Vec<age::pq::Identity>,
+    ) -> (Result<u64, RestoreError>, Vec<u8>) {
+        let sink = Sink::default();
+        let result = decode(ByteStream::from(object), identities, Box::new(sink.clone())).await;
+        let written = sink.0.lock().unwrap().clone();
+        (result, written)
+    }
+
+    #[tokio::test]
+    async fn plain_backup() {
+        let (result, written) = restore(compressed(b"CREATE TABLE t;"), Vec::new()).await;
+        assert_eq!(result.unwrap(), 15);
+        assert_eq!(written, b"CREATE TABLE t;");
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_with_the_right_key() {
+        let identity = age::pq::Identity::generate();
+        let object = encrypted(&compressed(b"secret rows"), &identity);
+
+        let (result, written) = restore(object, vec![identity]).await;
+
+        assert_eq!(result.unwrap(), 11);
+        assert_eq!(written, b"secret rows");
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_without_or_with_the_wrong_key() {
+        let identity = age::pq::Identity::generate();
+        let object = encrypted(&compressed(b"secret rows"), &identity);
+
+        let (missing, _) = restore(object.clone(), Vec::new()).await;
+        assert!(
+            matches!(&missing, Err(RestoreError::Decode(m)) if m.contains("--identity")),
+            "{missing:?}"
+        );
+
+        let (wrong, written) = restore(object, vec![age::pq::Identity::generate()]).await;
+        assert!(
+            matches!(&wrong, Err(RestoreError::Decode(m)) if m.contains("right private key")),
+            "{wrong:?}"
+        );
+        assert_eq!(written, Vec::<u8>::new());
+    }
+
+    #[tokio::test]
+    async fn corrupt_or_foreign_data_is_a_decode_error() {
+        let (garbage, _) = restore(b"this is not a backup".to_vec(), Vec::new()).await;
+        assert!(
+            matches!(garbage, Err(RestoreError::Decode(_))),
+            "{garbage:?}"
+        );
+
+        let mut truncated = compressed(&b"x".repeat(100_000));
+        truncated.truncate(truncated.len() / 2);
+        let (cut, _) = restore(truncated, Vec::new()).await;
+        assert!(matches!(cut, Err(RestoreError::Decode(_))), "{cut:?}");
+    }
+}

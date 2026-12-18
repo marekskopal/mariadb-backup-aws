@@ -13,18 +13,26 @@ name = "mariadb-backup-aws"
 path = "src/main.rs"
 
 [dependencies]
+age.workspace = true
+bytes.workspace = true
 clap.workspace = true
 getrandom.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
 jiff.workspace = true
 mariadb-backup-aws-core.workspace = true
 mariadb-backup-aws-pipeline.workspace = true
+rustix.workspace = true
+rustls.workspace = true
 secrecy.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-age.workspace = true
 aws-sdk-s3.workspace = true
 tokio.workspace = true
 zstd.workspace = true

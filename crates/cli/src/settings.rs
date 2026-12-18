@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use mariadb_backup_aws_core::config::{
     self, Config, Encryption, Key, Layer, PasswordSource, RecipientsSource, Retention, Sse,
+    StorageConfig,
 };
 use mariadb_backup_aws_core::dump::{Databases, Endpoint, Tls};
 use secrecy::SecretString;
@@ -117,11 +118,11 @@ pub struct Loaded {
     pub recipients: Option<Vec<String>>,
 }
 
-/// Loads and validates the configuration. The error is ready to print.
-pub fn load(
+/// Merges flags > environment > config file. The error is ready to print.
+fn merged(
     flags: &Flags,
     env: impl IntoIterator<Item = (OsString, OsString)>,
-) -> Result<Loaded, String> {
+) -> Result<Layer, String> {
     let env: Vec<(String, String)> = env
         .into_iter()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string())))
@@ -148,8 +149,23 @@ pub fn load(
     };
     let env_layer = Layer::from_env(env).map_err(|error| error.to_string())?;
 
-    let config = Config::from_layer(&Layer::merge(&[&flags.layer(), &env_layer, &file_layer]))
-        .map_err(|error| error.to_string())?;
+    Ok(Layer::merge(&[&flags.layer(), &env_layer, &file_layer]))
+}
+
+/// The storage settings only, for `list` and `restore`.
+pub fn load_storage(
+    flags: &Flags,
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<StorageConfig, String> {
+    StorageConfig::from_layer(&merged(flags, env)?).map_err(|error| error.to_string())
+}
+
+/// Loads and validates the configuration. The error is ready to print.
+pub fn load(
+    flags: &Flags,
+    env: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<Loaded, String> {
+    let config = Config::from_layer(&merged(flags, env)?).map_err(|error| error.to_string())?;
 
     let password = match &config.db.password {
         PasswordSource::Inline(password) => password.clone(),

@@ -8,4 +8,5 @@ pub mod config;
 pub mod dump;
 pub mod naming;
 pub mod retention;
+pub mod schedule;
 pub mod values;

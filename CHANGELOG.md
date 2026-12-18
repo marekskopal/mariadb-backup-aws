@@ -25,6 +25,13 @@ maintained on the `1.x` branch for security fixes only.
 - End-to-end suite against MariaDB 11.8 and MinIO, run in CI: backup and restore to identical data (plain and encrypted), multipart, failed dumps, a hostile password, no overwrite
 - Retention: `RETENTION_MODE=lifecycle` (default) checks before each backup that an S3 Lifecycle rule expires objects under the prefix and warns if not; `RETENTION_MODE=count` keeps the newest `RETENTION_COUNT` v2 backups after a successful upload and never touches v1 backups or unrelated objects (exit 5 if a delete fails; the new backup is stored)
 - Object Lock (`S3_OBJECT_LOCK_MODE`, `S3_OBJECT_LOCK_DAYS`) and SSE-KMS (`S3_SSE=aws:kms`), covered end to end
+- `run [--run-on-start]`: backs up on `BACKUP_SCHEDULE` (5-field cron, UTC) until SIGINT/SIGTERM; the image's default command, daily at 01:00 UTC
+- `restore <key|latest> [--identity FILE] [-o FILE]`: downloads, decrypts and decompresses a backup; never overwrites or leaves a partial file, refuses to write to a terminal (exit 7 for a wrong key or corrupt data)
+- `list`: the backups under the prefix with time, size and encryption
+- `keygen [-o FILE]`: a post-quantum age key pair in `age-keygen -pq` format
+- `config check` now logs in to the database, reaches the bucket and starts and aborts a test upload (`--offline` to skip)
+- `HEARTBEAT_URL`: healthchecks.io-style start, success and failure pings
+- Process hardening: umask 077, no core dumps, not dumpable; `backup` and `run` refuse root unless `ALLOW_ROOT=true`
 
 ### Removed
 - `DB_CONNECT_TIMEOUT`: `mariadb-dump` has no connect timeout option; `BACKUP_TIMEOUT` bounds the whole run

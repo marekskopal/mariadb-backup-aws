@@ -33,5 +33,8 @@ COPY --from=build /mariadb-backup-aws /usr/local/bin/mariadb-backup-aws
 
 USER 65532:65532
 
+# By default the container stays up and backs up daily at 01:00 UTC, as v1 did.
+# Override BACKUP_SCHEDULE, or run `backup` from an external scheduler instead.
+ENV BACKUP_SCHEDULE="0 1 * * *"
 ENTRYPOINT ["/usr/local/bin/mariadb-backup-aws"]
-CMD ["--help"]
+CMD ["run"]

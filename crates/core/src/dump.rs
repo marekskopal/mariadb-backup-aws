@@ -303,6 +303,34 @@ pub fn dump_args(extra: &[DumpOption], databases: &Databases) -> Vec<String> {
     args
 }
 
+/// Arguments for a connectivity check (`config check`): `mariadb-dump` logs in, checks
+/// TLS and walks the selected databases, but writes no schema or data.
+#[must_use]
+pub fn check_args(databases: &Databases) -> Vec<String> {
+    let mut args: Vec<String> = [
+        format!("--defaults-extra-file={OPTION_FILE_PATH}").as_str(),
+        "--no-data",
+        "--no-create-info",
+        "--no-create-db",
+        "--skip-routines",
+        "--skip-events",
+        "--skip-triggers",
+        "--skip-comments",
+    ]
+    .iter()
+    .map(|&arg| arg.to_owned())
+    .collect();
+    match databases {
+        Databases::All => args.push("--all-databases".to_owned()),
+        Databases::List(names) => {
+            args.push("--databases".to_owned());
+            args.push("--".to_owned());
+            args.extend(names.iter().cloned());
+        }
+    }
+    args
+}
+
 /// Where `mariadb-dump` connects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
