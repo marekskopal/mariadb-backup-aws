@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+v2.0.0 is a rewrite from scratch in Rust; see [docs/v2/SPEC.md](docs/v2/SPEC.md). v1 is
+maintained on the `1.x` branch for security fixes only.
+
+### Changed
+- `main` now holds the v2 Rust workspace (M0 skeleton: commands defined, none implemented yet). The PHP implementation, its Composer package files and the PHP release workflow were removed from `main`
+- The Docker image is built from the Rust binary on Alpine 3.25 with `mariadb-client`, runs as UID 65532, and has base images pinned by digest
+- CI runs rustfmt, clippy (pedantic, no `unwrap`/`expect`/`panic`/indexing/unchecked arithmetic), the binary tests, cargo-deny and an image smoke test; actions are pinned by commit SHA
+
 ## [1.0.2] - 2026-10-21
 
 Maintenance release: PHP base image update and test tooling changes. No functional changes to the backup workflow.

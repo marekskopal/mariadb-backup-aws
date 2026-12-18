@@ -1,0 +1,19 @@
+[package]
+name = "mariadb-backup-aws"
+description = "Streams MariaDB dumps to AWS S3 (or an S3-compatible server), compressed and optionally encrypted"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mariadb-backup-aws"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true

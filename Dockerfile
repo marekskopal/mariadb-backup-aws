@@ -1,39 +1,33 @@
-FROM composer:2.10.3 AS composer
-FROM mlocati/php-extension-installer:2.11.12 AS php-extension-installer
-FROM php:8.5.12-cli-alpine AS php
+# syntax=docker/dockerfile:1
+#
+# v2 image (spec §10). Base images are pinned by digest; bump tag and digest together.
+# M0 skeleton: the hardened runtime settings, signing, SBOM and provenance arrive in M5.
 
-COPY --from=php-extension-installer /usr/bin/install-php-extensions /usr/local/bin/
+FROM rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 AS build
 
-RUN install-php-extensions \
-    curl
+RUN apk add --no-cache musl-dev
 
-RUN set -x \
-    && apk add --no-cache \
-        supervisor \
-   		supercronic \
-    	curl \
-    	mariadb-client
+WORKDIR /build
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
 
-COPY --from=composer /usr/bin/composer /usr/local/bin/composer
+# The host target of the Alpine Rust image is *-linux-musl, which links statically.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked --bin mariadb-backup-aws \
+    && cp target/release/mariadb-backup-aws /mariadb-backup-aws
 
-COPY ./docker/etc/supervisor/supervisor.conf /etc/supervisor/supervisor.conf
 
-ENV AWS_ROOT_PATH=backup
-ENV AWS_MAX_BACKUPS=30
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
-ENTRYPOINT /usr/bin/supervisord -c /etc/supervisor/supervisor.conf
+# mariadb-client provides mariadb-dump, the only runtime dependency.
+RUN apk add --no-cache mariadb-client \
+    && addgroup -S -g 65532 backup \
+    && adduser -S -D -H -u 65532 -G backup -s /sbin/nologin backup
 
-COPY ./docker/etc/cron.d /etc/cron.d
-RUN chmod 0600 /etc/cron.d/*
+COPY --from=build /mariadb-backup-aws /usr/local/bin/mariadb-backup-aws
 
-COPY ./docker/docker-php.ini /usr/local/etc/php/conf.d/docker-php.ini
+USER 65532:65532
 
-COPY ./bin /app/bin
-COPY ./src /app/src
-COPY ./composer.json /app/
-
-WORKDIR /app/
-
-RUN rm -rf /app/vendor \
-    && COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --no-progress --classmap-authoritative -d /app/ \
-    && composer clear-cache
+ENTRYPOINT ["/usr/local/bin/mariadb-backup-aws"]
+CMD ["--help"]

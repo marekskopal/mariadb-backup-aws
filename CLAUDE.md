@@ -2,78 +2,57 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## State of the repository
+
+`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). The current milestone is **M0 done** (workspace skeleton, CI, image); next is M1.
+
+v1 (PHP) lives on the **`1.x`** branch, which receives security fixes only. Do not port PHP code; port the lessons recorded below and in the spec.
+
 ## Commands
 
+The toolchain is pinned in `rust-toolchain.toml` (rustup installs it automatically). Rust is not installed on the maintainer's Mac; run cargo through the pinned image instead, with `target/` in a Docker volume (building onto the macOS bind mount crashes rustc with SIGBUS):
+
 ```bash
-# Install dependencies
-composer install
+docker run --rm -v "$PWD":/src -v mba-cargo-registry:/usr/local/cargo/registry -v mba-target:/target \
+  -e CARGO_TARGET_DIR=/target -w /src rust:1.100.1-alpine3.25 \
+  sh -c 'apk add -q musl-dev && rustup component add rustfmt clippy && <cargo commands>'
+```
 
-# Run unit tests and the console entrypoint test
-./vendor/bin/phpunit --testsuite default
+```bash
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo deny check                      # needs git in the container: apk add git
+docker build -t mariadb-backup-aws .  # image smoke: docker run --rm mariadb-backup-aws --version
+```
 
-# Run a single test
-./vendor/bin/phpunit --filter TestName
+End-to-end stack (MariaDB + MinIO), used by tests from M2 on:
 
-# Run the end-to-end suite against a simulated AWS (MariaDB + MinIO)
+```bash
 docker compose -f docker-compose.test.yml up -d --wait
-set -a && . ./.env.test && set +a
-./vendor/bin/phpunit --testsuite integration
 docker compose -f docker-compose.test.yml down -v
-
-# Static analysis (level 9)
-./vendor/bin/phpstan analyse
-
-# Code style check
-./vendor/bin/phpcs
-
-# Run backup manually
-./bin/console mariaDbBackup:aws [options]
 ```
 
 ## Architecture
 
-This is a PHP CLI tool that dumps MariaDB databases and uploads them to AWS S3, with automatic backup rotation.
+Cargo workspace (spec §9):
 
-**Three core classes:**
+- `crates/core` (`mariadb-backup-aws-core`): pure logic, no I/O. Config, option-file escaping, dump args and the option denylist, key naming, retention selection.
+- `crates/pipeline` (`mariadb-backup-aws-pipeline`): `mariadb-dump` child → zstd → optional age → S3 multipart upload, and the commit protocol: the upload is completed only after `mariadb-dump` exits 0 with non-empty output, otherwise aborted.
+- `crates/cli` (package and binary `mariadb-backup-aws`): clap, logging, signals, scheduler, exit codes (spec §8.2). Keep it thin.
 
-- `MariaDbBackupAwsCommand` — Symfony Console command that orchestrates the workflow; reads config from CLI options or environment variables (option takes precedence over env var, then default). Wraps dump + upload in `try/finally` so the local dump is always cleaned up.
-- `MariaDbDump` — Runs `mariadb-dump` via `proc_open` (array form, no shell) and streams its stdout through gzip into `{sys_get_temp_dir()}/{timestamp}.sql.gz`. Credentials and port are written to a temporary `--defaults-extra-file` (never passed on the command line, so they don't appear in the process list). The backup file is created `0600`. Dumps with consistent/complete defaults (`--single-transaction --routines --events --triggers`); extra options can be appended via `extraDumpOptions`. Checks `mariadb-dump`'s real exit code and fails if the dump produced no output. Supports a single database, a comma-separated list (`--databases`), or all databases when none is given (`--all-databases`).
-- `AwsProvider` — Uploads the gzip to S3 at `{rootPath}/{YYYY-MM-DD}/{filename}` with `ServerSideEncryption=AES256`, then enforces the max backup count by deleting the oldest entries. An optional `awsEndpoint` (`--aws-endpoint` / `AWS_ENDPOINT`) targets an S3-compatible server; a custom endpoint also switches on path-style addressing, since such servers cannot serve AWS's virtual-hosted `{bucket}.{host}` style. The config is built by the pure, unit-tested `AwsProvider::createClientConfig()`.
+## Rules
 
-**`bin/console` is covered by a test on purpose:** v0.3.1 and v1.0.0 shipped an entrypoint calling `Application::add()`, removed in symfony/console 8 (`addCommand()` now). Every invocation died with a PHP fatal error, yet the suite stayed green because every test constructed the command class directly. `tests/ConsoleEntrypointTest.php` runs the real binary in a subprocess, which is the only way to catch that class of breakage; `tests/Support/ConsoleRunner.php` is the shared helper.
-
-**S3 path structure:** `{AWS_ROOT_PATH}/{YYYY-MM-DD}/{timestamp}.sql.gz` (timestamp is `Y-m-d_H-i-s` plus a short random suffix to avoid collisions).
-
-**Backup rotation:** `AwsProvider` lists all objects under the root path (paginated, so it is not capped at 1000 keys), sorts them by `LastModified`, and deletes the oldest when the count exceeds `AWS_MAX_BACKUPS` (default: 30). The selection logic lives in the pure, unit-tested `AwsProvider::selectObjectsToDelete()`. `maxBackups` must be ≥ 1 (validated in the constructor).
-
-**Why no shell pipeline:** running `mariadb-dump | gzip` through a shell would surface gzip's exit code, not `mariadb-dump`'s, silently turning a failed dump into an empty "successful" backup. `proc_open` without a shell avoids this and also keeps credentials out of `ps`.
-
-## Docker
-
-The container runs via Supervisord + Supercronic. The cron schedule (`docker/etc/cron.d/mariadb-backup-aws`) triggers `bin/console mariaDbBackup:aws` at 1:00 AM daily, logging to `/app/log/cron.log`.
-
-```bash
-docker-compose up --build   # start container
-docker-compose exec mariadb-backup-aws bin/console mariaDbBackup:aws  # manual run
-```
+- `unsafe_code` is forbidden workspace-wide. Clippy pedantic plus `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` and `arithmetic_side_effects` are denied (workspace `[lints]`); tests may unwrap/expect/panic/index (`clippy.toml`), and integration-test helpers need a file-level `#![allow]`.
+- Every crate opts in with `[lints] workspace = true`; shared dependencies go in `[workspace.dependencies]` with the smallest feature set that works.
+- `Cargo.lock` is committed and every build uses `--locked`. v1 did not commit `composer.lock`, and that is how a release resolved a dependency version its code could not run on.
+- New dependencies must pass `cargo deny check`; add a licence to `deny.toml` only after checking the crate.
+- GitHub Actions are pinned by commit SHA with the release in a comment; workflows default to `permissions: contents: read`.
+- Base images in the `Dockerfile` are pinned by tag **and** digest; bump both together.
+- Secrets never come from command-line flags, never reach logs, and are not inherited by the `mariadb-dump` child (spec §6).
 
 ## Testing
 
-Three layers, and the layering matters:
-
-- **Unit** (`tests/`, suite `default`) — pure logic: command builders, option-file content, rotation selection, client config.
-- **Entrypoint** (`tests/ConsoleEntrypointTest.php`, suite `default`) — spawns `bin/console` itself. Requires no database or S3.
-- **End-to-end** (`tests/Integration/`, suite `integration`) — the published binary against a live MariaDB and MinIO (an S3-compatible stand-in for S3). Skips itself unless `MARIADB_TEST_*` and `S3_TEST_*` are set; `docker-compose.test.yml` + `.env.test` provide them, and CI runs the same Compose stack (job services cannot override the MinIO image's `server /data` command).
-
-`docker-compose.test.yml` gives MinIO a `MINIO_KMS_SECRET_KEY` so it honours the AES-256 SSE header the uploader sends; without a KMS key MinIO rejects it.
-
-The end-to-end suite pins down the failure modes seen in production: a failed dump must upload nothing (v0.2.0 uploaded an empty gzip and rotated good backups out), rotation must delete only the oldest surplus objects, and option-file quoting must survive a password containing a quote, a backslash, a `#` and a trailing space — unquoted, the client trims that trailing space and authentication fails, so the test is a real canary for the escaping.
-
-Because `composer.lock` is not committed, the Docker image resolves dependencies at build time; that is how a `^8.1` console ended up under `add()`-era code. CI's `docker-smoke` job and the release workflow both run the entrypoint from the built image before it is published.
-
-## Code conventions
-
-- All classes use `declare(strict_types=1)`; the two service classes are `final readonly`
-- Sensitive parameters (passwords, AWS keys) are annotated with `#[SensitiveParameter]`
-- PHPStan level 9, PHP ≥ 8.4
-- Dead code is detected by `shipmonk/dead-code-detector` (PHPStan extension). Usages from `tests/` count, so test-only public methods pass; they are still annotated `@api` to document the intent
+- `crates/cli/tests/binary.rs` runs the **real binary** in a subprocess. Keep it: v0.3.1 and v1.0.0 shipped an entrypoint that died on every invocation while every library-level test stayed green. CI's `docker-smoke` job does the same against the built image.
+- The end-to-end suite (from M2) must keep v1's production canaries: a failed dump uploads nothing (v0.2.0 uploaded an empty gzip and rotated good backups out); count-mode rotation deletes only the oldest surplus; a DB password containing `"`, `\`, `#` and a trailing space survives option-file quoting.
+- `docker-compose.test.yml` gives MinIO a `MINIO_KMS_SECRET_KEY`; without it MinIO rejects the SSE header the uploader sends.

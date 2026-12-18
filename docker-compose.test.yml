@@ -1,10 +1,12 @@
-# Integration test environment: a real MariaDB plus MinIO, an S3-compatible server that
-# stands in for AWS S3, so the whole backup workflow (dump -> gzip -> upload -> rotate)
-# can be exercised end to end without touching a real AWS account.
+# End-to-end test environment: a real MariaDB plus MinIO, an S3-compatible server that
+# stands in for AWS S3, so the whole backup workflow can be exercised without touching a
+# real AWS account. Connection details are in .env.test.
 #
 #   docker compose -f docker-compose.test.yml up -d --wait
-#   set -a && . ./.env.test && set +a && vendor/bin/phpunit --testsuite integration
 #   docker compose -f docker-compose.test.yml down -v
+#
+# v2 end-to-end tests, and the command that runs them, arrive in M2 (spec §11, §14);
+# until then the stack is unused by CI.
 
 services:
     mariadb:
@@ -26,7 +28,8 @@ services:
             MINIO_ROOT_USER: minioadmin
             MINIO_ROOT_PASSWORD: minioadmin
             # Enables SSE-S3, so the ServerSideEncryption=AES256 header the uploader
-            # sends is honoured here the same way AWS honours it.
+            # sends is honoured here the same way AWS honours it; without a KMS key
+            # MinIO rejects the header.
             MINIO_KMS_SECRET_KEY: 'mariadb-backup-test-key:bWFyaWFkYi1iYWNrdXAtYXdzLXRlc3Qta2V5LTEyMzQ='
         ports:
             - '19000:9000'

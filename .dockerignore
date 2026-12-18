@@ -1,0 +1,6 @@
+# Only the Rust workspace is needed to build the image.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/

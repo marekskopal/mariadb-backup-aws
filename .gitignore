@@ -1,7 +1,4 @@
-vendor
-ray.php
-.phpunit.cache
-.phpunit.result.cache
+/target
 .idea
-composer.lock
 .env
+.DS_Store

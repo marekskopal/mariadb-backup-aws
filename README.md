@@ -6,6 +6,10 @@
 [![PHP Version](https://img.shields.io/packagist/php-v/marekskopal/mariadb-backup-aws.svg)](https://packagist.org/packages/marekskopal/mariadb-backup-aws)
 [![License](https://img.shields.io/packagist/l/marekskopal/mariadb-backup-aws.svg)](LICENSE)
 
+> [!WARNING]
+> **`main` is v2.0.0 in development** (a rewrite in Rust, see [docs/v2/SPEC.md](docs/v2/SPEC.md)) and does not run backups yet.
+> The released, supported version is v1: use the [`1.x` branch](https://github.com/marekskopal/mariadb-backup-aws/tree/1.x), the `1` Docker tag or the Composer package. This README still describes v1.
+
 A small, dependable CLI tool that dumps one or more MariaDB databases, compresses the dump, uploads it to AWS S3, and rotates old backups automatically. Ships as a Composer package and as a ready-to-run Docker image with a built-in daily schedule.
 
 ## Features

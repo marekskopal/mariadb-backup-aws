@@ -264,6 +264,7 @@ Precedence: **CLI flag > environment variable > config file (`--config FILE` / `
 | Code | Meaning |
 |---|---|
 | 0 | Backup completed |
+| 1 | Unexpected internal error |
 | 2 | Configuration error |
 | 3 | Dump failed (nothing uploaded) |
 | 4 | Upload failed (upload aborted) |
@@ -302,7 +303,8 @@ Cargo workspace
 
 - **`Cargo.lock` is committed.** v1's uncommitted `composer.lock` is how the `add()` / console 8 breakage shipped.
 - `cargo build --locked` everywhere.
-- `cargo-deny` (advisories, licenses, banned crates, crates.io as the only source, duplicate versions) and `cargo-audit` run in CI and nightly.
+- `cargo-deny` runs in CI and nightly: advisories (the RustSec database `cargo-audit` uses, so a separate `cargo-audit` run adds nothing), licenses, banned crates, crates.io as the only source, duplicate versions.
+- GitHub Actions are pinned by commit SHA, and every workflow runs with `permissions: contents: read` unless it publishes.
 - Dependency updates through Renovate or Dependabot. Each new crate gets a short review note in its PR (maintainer, unsafe usage, download count).
 - Artifacts:
   - Static `x86_64` and `aarch64` Linux musl binaries on GitHub Releases, with SHA-256 sums and **cosign** signatures.

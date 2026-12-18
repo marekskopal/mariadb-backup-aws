@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/pipeline", "crates/cli"]
+
+[workspace.package]
+version = "2.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/marekskopal/mariadb-backup-aws"
+publish = false
+
+[workspace.dependencies]
+mariadb-backup-aws-core = { path = "crates/core" }
+mariadb-backup-aws-pipeline = { path = "crates/pipeline" }
+# Minimal feature set: no colour support (drops anstream and its terminal-detection
+# crates) and no "did you mean" suggestions (drops strsim).
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+# No panicking shortcuts or unchecked arithmetic in production code. Tests may use
+# unwrap/expect/panic/indexing (see clippy.toml).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+# Keep integer overflow checks in release builds: a wrapped size or count must crash,
+# not silently produce a wrong part number or retention decision.
+overflow-checks = true
