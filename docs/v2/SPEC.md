@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft, for review (all open questions decided 2026-12-18; M0 and M1 done) |
+| Status | Draft, for review (all open questions decided 2026-12-18; M0, M1 and M2 done) |
 | Target | v2.0.0, a full rewrite in Rust; nothing carries over from the v1 PHP code base |
 | Date | 2026-12-18 |
 
@@ -55,7 +55,7 @@
 | Async runtime | `tokio` (rt-multi-thread, minimal features) | Required by the AWS SDK |
 | S3 | `aws-sdk-s3` + `aws-config`, `default-features = false`, rustls | Official SDK, standard credential chain |
 | TLS | `rustls` (aws-lc-rs provider); **no OpenSSL** in our binary | Memory-safe TLS; FIPS option via aws-lc |
-| Encryption (optional) | `age` (X25519 recipients; passphrase-free) | Audited format, public-key only on the host, streaming |
+| Encryption (optional) | `age` 0.13, **post-quantum recipients only** (ML-KEM-768 + X25519, `age1pq1…`) | Reference implementation, public key only on the host, streaming (§6.3). Costs ~98 crates (P-256, HPKE, ML-KEM and i18n are not optional in 0.13), accepted over implementing the format ourselves |
 | Compression | `zstd` (bindings to libzstd) | Faster and smaller than gzip. The C dependency is accepted: libzstd is widely used and fuzzed |
 | CLI | `clap` (derive) | |
 | Config file | `toml` (parse only) | Flat table, unknown keys rejected (§8.1) |
@@ -78,7 +78,7 @@ mariadb-backup-aws run               # long-running: performs `backup` on BACKUP
 mariadb-backup-aws list              # list backups under the prefix (key, size, date)
 mariadb-backup-aws restore <key|latest> [--identity FILE] [-o FILE|-]
                                      # download → decrypt → decompress → stdout/file (needs the private key for encrypted backups)
-mariadb-backup-aws keygen            # print a fresh age keypair (convenience; key must be stored offline)
+mariadb-backup-aws keygen            # print a fresh post-quantum age key pair (the private key must be stored offline)
 mariadb-backup-aws config check      # validate config + connectivity (DB login, bucket access) without dumping
 mariadb-backup-aws --version
 ```
@@ -101,7 +101,7 @@ mariadb-backup-aws --version
 
 - Times are UTC (v1 used local time, so the dates were ambiguous).
 - Object metadata: `x-amz-meta-format: 2`, `x-amz-meta-tool-version`, `x-amz-meta-compression: zstd`, `x-amz-meta-encryption: none|age`, `x-amz-meta-databases` (only when `BACKUP_METADATA_DATABASES=true`; off by default, because database names can themselves be sensitive).
-- Checksum: `ChecksumAlgorithm=SHA256` on every part, plus a full-object checksum, so S3 verifies integrity on upload.
+- Checksum: `ChecksumAlgorithm=SHA256` on every part (S3 combines them into a composite checksum for the object), so S3 verifies integrity on upload. The zstd frame carries its own checksum as well, so a restore detects corruption even without encryption.
 
 ---
 
@@ -121,7 +121,7 @@ part buffer (PART_SIZE, default 16 MiB) ──► UploadPart (≤ UPLOAD_CONCURR
                                               with SHA-256 checksum per part
 ```
 
-- Peak memory ≈ `PART_SIZE × (UPLOAD_CONCURRENCY + 1)` plus the zstd window ≈ **~60 MiB with the defaults**, regardless of database size.
+- Peak memory is bounded by `PART_SIZE × (UPLOAD_CONCURRENCY + 2)`: the parts in flight, one waiting in a channel of capacity 1, and one being filled (≤ 64 MiB of buffers with the defaults), regardless of database size. Measured in M2: an 82 MB dump with encryption peaked at **40 MiB for the whole container, `mariadb-dump` included**.
 - Backpressure: when the upload is slower, the pipe to `mariadb-dump` fills and the dump blocks. Nothing is buffered without limit.
 - S3 allows at most 10,000 parts. With 16 MiB parts that is about 156 GiB compressed per backup. The part size can be configured. The tool fails before starting if `BACKUP_MAX_SIZE` would not fit.
 
@@ -130,7 +130,7 @@ part buffer (PART_SIZE, default 16 MiB) ──► UploadPart (≤ UPLOAD_CONCURR
 1. `CreateMultipartUpload` with `If-None-Match: *`, SSE and the checksum algorithm.
 2. Stream the parts.
 3. When `mariadb-dump` exits:
-   - exit code ≠ 0, **or** zero bytes of dump output, **or** stderr containing a fatal pattern → `AbortMultipartUpload`, exit with code `3`.
+   - exit code ≠ 0, **or** zero bytes of dump output → `AbortMultipartUpload`, exit with code `3`. The tail of `mariadb-dump`'s stderr goes into the error message; stderr on a successful run is logged as a warning.
    - otherwise flush the encryptor (if any) and the compressor, upload the final part, then `CompleteMultipartUpload`.
 4. The object becomes visible **only** at `CompleteMultipartUpload`. A failure at any point before that leaves no backup object behind.
 5. On SIGTERM or SIGINT: kill the child, abort the upload, exit with code `130` or `143`.
@@ -140,7 +140,7 @@ part buffer (PART_SIZE, default 16 MiB) ──► UploadPart (≤ UPLOAD_CONCURR
 
 - `BACKUP_TIMEOUT` (default `6h`) is a hard limit on the whole run. When it is reached, the run is aborted as described above.
 - Per-request retries use the AWS SDK's standard retry mode (exponential backoff, 5 attempts). A part is retried from its in-memory buffer.
-- `mariadb-dump` connect timeout: `DB_CONNECT_TIMEOUT` (default `30s`).
+- There is no separate connect timeout: `mariadb-dump` has no such option, and an unknown option in the `[client]` group makes it exit (found by the M2 end-to-end tests). `BACKUP_TIMEOUT` bounds a hanging connection.
 
 ---
 
@@ -159,7 +159,7 @@ Command-line flags are visible to every user on the host, so secrets are never a
 ### 6.2 Handing the password to `mariadb-dump`
 
 - **Decided (Q3, verified against MariaDB 11.8):** the option file is written to a pipe connected to the child's **stdin**, and the child gets `--defaults-extra-file=/dev/stdin`. `mariadb-dump` never reads stdin otherwise. The password touches neither the command line nor any filesystem, and the standard library does this without `unsafe` code or an extra crate. No temp-file fallback is needed.
-- The option file is a `[client]` section with `user`, `password`, `host` and `port` (or `socket`), `connect-timeout` and the TLS settings, so the argument list carries no connection details at all.
+- The option file is a `[client]` section with `user`, `password`, `host` and `port` (or `socket`) and the TLS settings, so the argument list carries no connection details at all.
 - Quoting: every value is wrapped in `"`, with `\`, `"`, newline and carriage return escaped. Verified against the server with passwords containing `"`, `\`, `'`, `#`, `;`, `=`, `$(…)`, backticks, tabs, newlines, carriage returns, leading and trailing spaces and non-ASCII text. A raw newline breaks the file (it was v1's one gap). NUL is rejected. The `option_quote` fuzz target checks that the quoting round-trips through a model of MariaDB's reader and always stays on one line.
 
 ### 6.3 Encryption
@@ -167,6 +167,7 @@ Command-line flags are visible to every user on the host, so secrets are never a
 - **Optional, off by default**, matching v1 (which uploads plaintext gzip with SSE only). Switched on with `ENCRYPTION=age`.
 - The setting is explicit, and a half-configured state is a configuration error in both directions: `ENCRYPTION=age` without any recipient fails, and recipients set while `ENCRYPTION=none` also fail. A typo therefore cannot silently produce unencrypted backups.
 - When encryption is off, every run logs one `info` line saying so, and `config check` prints a recommendation to switch it on.
+- **Post-quantum recipients only (`age1pq1…`, ML-KEM-768 + X25519 hybrid).** Backups are long-lived, which is exactly what a "harvest now, decrypt later" attacker collects. The age crate also already gates encryption to classic X25519 keys behind a `legacy` feature it plans to switch off by default. Classic `age1…` keys are rejected with a hint; v1 had no client-side encryption, so no existing keys are affected. Decryption needs age ≥ 1.3, rage ≥ 0.13, or this tool's `restore`.
 - Several recipients are supported, e.g. an "ops" key and an offline "break-glass" key.
 - SSE is still applied on top: `S3_SSE=AES256` (default) or `aws:kms` with `S3_SSE_KMS_KEY_ID`.
 - The documentation covers key handling: generate the key offline, store the identity file in a password manager or HSM, and test restores.
@@ -244,7 +245,6 @@ The config file is a flat TOML table whose keys are the environment names in low
 | `DB_DATABASES` | `--db-databases` | all | Comma-separated |
 | `DB_DUMP_OPTIONS` | `--db-dump-options` | — | Allowlist in §4.2 |
 | `DB_TLS`, `DB_TLS_CA` | `--db-tls`, `--db-tls-ca` | `verify` | |
-| `DB_CONNECT_TIMEOUT` | | `30s` | |
 | `S3_BUCKET` | `--s3-bucket` | required | |
 | `S3_PREFIX` | `--s3-prefix` | `backup` | |
 | `AWS_REGION` | `--aws-region` | from chain | |
@@ -272,6 +272,7 @@ The config file is a flat TOML table whose keys are the environment names in low
 | 2 | Configuration error |
 | 3 | Dump failed (nothing uploaded) |
 | 4 | Upload failed (upload aborted) |
+| 6 | Timed out (`BACKUP_TIMEOUT`; upload aborted) |
 | 5 | Retention step failed (the backup itself **is** stored) |
 | 130 / 143 | Interrupted (SIGINT / SIGTERM) |
 
@@ -328,7 +329,7 @@ Cargo workspace
 | Pipeline (fakes) | Commit protocol: abort on non-zero exit, on empty output, on timeout and on a signal; complete only when everything succeeded; backpressure bound |
 | Fuzz (`cargo-fuzz`, `fuzz/`) | `shell_words` (round-trip), `dump_options` (nothing forbidden is ever accepted), `config_toml`, `config_env` (no panics anywhere in validation), `option_quote` (round-trip through a model of MariaDB's reader), `object_key` (only exact self-written keys are recognised). 30 s per target on change, 5 min nightly |
 | Binary (`assert_cmd`) | The real binary starts, parses `--help` and config errors, returns the documented exit codes (the successor of v1's entrypoint test) |
-| End-to-end (Docker Compose: MariaDB + MinIO) | Full backup, then `restore`, then diff against the source, both with encryption off and on; a failed dump uploads nothing; the password canary (`"`, `\`, `#`, trailing space); count-mode rotation; `If-None-Match` collision; DB TLS verify |
+| End-to-end (`docker compose -f docker-compose.test.yml run --rm e2e`: MariaDB 11.8 + MinIO) | Backup, drop, restore with the `mariadb` client, then compare checksums, routines, triggers, events and views, both unencrypted and post-quantum encrypted; a multipart backup; a failed dump stores nothing and leaves no pending upload; the password canary (`"`, `\`, `'`, `#`, `$()`, backticks, newline, trailing space) through `DB_PASSWORD_FILE`; `If-None-Match` collision; DB TLS verify (the default). Count-mode rotation follows in M3 |
 | Image smoke | The built image runs `--version` and `config check` before it is pushed (keeps v1's `docker-smoke` job) |
 
 Targets: `core` has ~100 % line coverage. A test fails if peak RSS during a 1 GiB synthetic dump exceeds 96 MiB.
@@ -371,9 +372,9 @@ Targets: `core` has ~100 % line coverage. A test fails if peak RSS during a 1 Gi
 
 | | Scope | Exit criteria |
 |---|---|---|
-| M0 | Branch `1.x` from the current `main`; workspace skeleton, CI (fmt, clippy, deny, audit, test), release profile, Compose test stack | Green CI on an empty binary |
-| M1 | Spikes Q3, Q6, Alpine image size and CVE baseline; `core` crate (config, escaping, args, naming) | Unit tests plus fuzz targets running |
-| M2 | Pipeline: dump → zstd → (optional age) → multipart, commit protocol, signals, timeouts | E2E: backup, restore and diff; failed dump leaves nothing behind |
+| M0 ✅ | Branch `1.x` from the current `main`; workspace skeleton, CI (fmt, clippy, deny, audit, test), release profile, Compose test stack | Green CI on an empty binary |
+| M1 ✅ | Spikes Q3, Q6, Alpine image size and CVE baseline; `core` crate (config, escaping, args, naming) | Unit tests plus fuzz targets running |
+| M2 ✅ | Pipeline: dump → zstd → (optional age) → multipart, commit protocol, signals, timeouts; the `backup` command | E2E: backup, restore and diff; failed dump leaves nothing behind |
 | M3 | Retention (`lifecycle` check, `count`), Object Lock, SSE-KMS, ExpectedBucketOwner | E2E rotation and lock tests |
 | M4 | `run` mode, heartbeat, `list`, `restore`, `keygen`, `config check` | Binary tests for every command and exit code |
 | M5 | Hardened image, cosign, SBOM, provenance, docs (`README`, `MIGRATION.md`, IAM and Lifecycle templates) | Image smoke test; peak RSS test passes |

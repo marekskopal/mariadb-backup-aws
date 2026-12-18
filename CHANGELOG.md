@@ -20,6 +20,12 @@ maintained on the `1.x` branch for security fixes only.
 - v1 environment variables (`AWS_BUCKET`, `AWS_ROOT_PATH`, `AWS_MAX_BACKUPS`, …) are rejected with a message naming their v2 replacement
 - `DB_DUMP_OPTIONS` is checked against an allowlist of exact `mariadb-dump` option names
 - Fuzz targets for every parser in the core crate, run in CI on change and nightly
+- `backup`: streams `mariadb-dump` through zstd and optional age encryption into an S3 multipart upload, without touching local disk. The upload is completed only after the dump exits successfully with output; a failed dump, failed upload, timeout (exit 6) or SIGINT/SIGTERM aborts it, so nothing is stored. Objects are written with `If-None-Match: *`, SSE, SHA-256 part checksums and metadata
+- Client-side encryption to post-quantum age recipients (`ENCRYPTION=age`, `AGE_RECIPIENTS=age1pq1…`)
+- End-to-end suite against MariaDB 11.8 and MinIO, run in CI: backup and restore to identical data (plain and encrypted), multipart, failed dumps, a hostile password, no overwrite
+
+### Removed
+- `DB_CONNECT_TIMEOUT`: `mariadb-dump` has no connect timeout option; `BACKUP_TIMEOUT` bounds the whole run
 
 ## [1.0.2] - 2026-10-21
 

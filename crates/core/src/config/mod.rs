@@ -126,7 +126,6 @@ pub struct DbConfig {
     pub databases: Databases,
     pub extra_dump_options: Vec<DumpOption>,
     pub tls: Tls,
-    pub connect_timeout: Duration,
 }
 
 /// S3 settings. Credentials are not here: they come from the AWS default credential
@@ -326,7 +325,6 @@ fn db_config(v: &Values<'_>) -> Result<DbConfig, ConfigError> {
         databases: v.parse(Key::DbDatabases, "", dump::parse_databases)?,
         extra_dump_options: v.parse(Key::DbDumpOptions, "", dump::parse_dump_options)?,
         tls,
-        connect_timeout: v.parse(Key::DbConnectTimeout, "30s", parse_duration)?,
     })
 }
 
@@ -466,10 +464,17 @@ fn retention(v: &Values<'_>) -> Result<Retention, ConfigError> {
 }
 
 /// Parses age recipients separated by commas, whitespace or newlines; `#` starts a
-/// comment line, as in age's recipients files. Checks the `age1…` X25519 form; the
-/// cryptographic parse happens when the encryptor is built.
+/// comment line, as in age's recipients files.
+///
+/// Only post-quantum hybrid recipients (`age1pq1…`, ML-KEM-768 + X25519) are accepted.
+/// Backups are long-lived, so they are exactly the data a "harvest now, decrypt later"
+/// attacker stores, and the age crate already gates encryption to classic X25519 keys
+/// behind a `legacy` feature that it plans to switch off by default. This checks the
+/// form; the cryptographic parse happens when the encryptor is built.
 pub fn parse_recipients(value: &str) -> Result<Vec<String>, String> {
     const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    /// A post-quantum recipient is about 1,960 characters; anything much shorter is not one.
+    const MIN_LENGTH: usize = 1_000;
 
     let recipients: Vec<String> = value
         .lines()
@@ -482,13 +487,25 @@ pub fn parse_recipients(value: &str) -> Result<Vec<String>, String> {
         return Err("contains no recipients".to_owned());
     }
     for recipient in &recipients {
-        let valid = recipient
-            .strip_prefix("age1")
-            .is_some_and(|data| data.len() == 58 && data.chars().all(|c| BECH32.contains(c)));
-        if !valid {
+        let shown: String = recipient.chars().take(16).collect();
+        if recipient.starts_with("AGE-SECRET-KEY") {
             return Err(format!(
-                "`{recipient}` is not an age X25519 public key (age1…, 62 characters); \
-                 make sure it is the public key, never the AGE-SECRET-KEY"
+                "`{shown}…` is a private key; configure the public key (age1pq1…) and keep the \
+                 private key offline"
+            ));
+        }
+        let valid = recipient.strip_prefix("age1pq1").is_some_and(|data| {
+            data.len() >= MIN_LENGTH && data.chars().all(|c| BECH32.contains(c))
+        });
+        if !valid {
+            let hint = if recipient.starts_with("age1") {
+                "; classic X25519 keys (age1…) are not accepted, generate a post-quantum key \
+                 with `mariadb-backup-aws keygen` or `age-keygen -pq`"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "`{shown}…` is not an age post-quantum public key (age1pq1…){hint}"
             ));
         }
     }

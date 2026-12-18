@@ -49,7 +49,7 @@ fn usage_error_exits_with_code_2() {
 
 #[test]
 fn unimplemented_command_fails_instead_of_pretending_success() {
-    let output = run(&["backup"]);
+    let output = run(&["list"]);
 
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));

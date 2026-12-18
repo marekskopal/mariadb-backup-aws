@@ -202,7 +202,10 @@ fn password_file_is_read_and_checked() {
 fn encryption_with_a_recipients_file() {
     let recipients = TempFile::new(
         "recipients.txt",
-        "# ops\nage1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p\n",
+        &format!(
+            "# ops\n{}",
+            include_str!("../../core/tests/data/pq-recipient.txt")
+        ),
     );
     let output = check(
         &["--encryption", "age"],

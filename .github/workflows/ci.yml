@@ -51,6 +51,25 @@ jobs:
         with:
           command: check
 
+  end-to-end:
+    name: End-to-end (MariaDB + MinIO)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same command developers run. The suite runs in the pinned Rust Alpine image
+      # because it needs a MariaDB 11.4+ client (zero-configuration TLS); the runner's
+      # packaged client is older. E2E_REQUIRED makes a skipped suite fail.
+      - name: Run end-to-end tests
+        run: docker compose -f docker-compose.test.yml run --rm e2e
+      - name: Stack logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.test.yml logs mariadb minio
+      - name: Stop stack
+        if: always()
+        run: docker compose -f docker-compose.test.yml down -v
+
   docker-smoke:
     name: Docker image smoke test
     runs-on: ubuntu-latest

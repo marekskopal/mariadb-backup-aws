@@ -6,7 +6,6 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -326,13 +325,15 @@ pub enum Tls {
     Disabled,
 }
 
-/// Everything the option file carries.
+/// Everything the option file carries. Only options every client in the `[client]`
+/// group understands may go here: `mariadb-dump` exits on an unknown one (it has no
+/// `connect-timeout`, for example, which is why there is no connect timeout setting;
+/// `BACKUP_TIMEOUT` bounds a hanging connection).
 pub struct ConnectionSettings<'a> {
     pub endpoint: &'a Endpoint,
     pub user: &'a str,
     pub password: &'a SecretString,
     pub tls: &'a Tls,
-    pub connect_timeout: Duration,
 }
 
 /// Renders the `[client]` option file. Every string value is quoted (see [`quote`]).
@@ -360,12 +361,6 @@ pub fn option_file(settings: &ConnectionSettings<'_>) -> Result<SecretString, St
             line(&mut file, "socket", path)?;
         }
     }
-    let _ = writeln!(
-        file,
-        "connect-timeout={}",
-        settings.connect_timeout.as_secs()
-    );
-
     match settings.tls {
         Tls::Verify { ca } => {
             file.push_str("ssl\nssl-verify-server-cert\n");
@@ -551,7 +546,6 @@ mod tests {
             user: "backup",
             password: &password,
             tls,
-            connect_timeout: Duration::from_secs(30),
         };
 
         let verify = Tls::Verify {
@@ -560,7 +554,7 @@ mod tests {
         assert_eq!(
             option_file(&settings(&verify)).unwrap().expose_secret(),
             "[client]\nuser=\"backup\"\npassword=\"p\\\"w#d \"\nhost=\"db\"\nport=3307\n\
-             connect-timeout=30\nssl\nssl-verify-server-cert\nssl-ca=\"/etc/ca.pem\"\n",
+             ssl\nssl-verify-server-cert\nssl-ca=\"/etc/ca.pem\"\n",
         );
         assert!(
             option_file(&settings(&Tls::Required))

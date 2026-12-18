@@ -1,12 +1,12 @@
 # End-to-end test environment: a real MariaDB plus MinIO, an S3-compatible server that
-# stands in for AWS S3, so the whole backup workflow can be exercised without touching a
-# real AWS account. Connection details are in .env.test.
+# stands in for AWS S3, and an `e2e` service that runs the end-to-end suite against them.
+# The suite needs a MariaDB 11.4+ client (zero-configuration TLS), which is why it runs in
+# the pinned Rust Alpine image rather than on the host:
 #
-#   docker compose -f docker-compose.test.yml up -d --wait
+#   docker compose -f docker-compose.test.yml run --rm e2e
 #   docker compose -f docker-compose.test.yml down -v
 #
-# v2 end-to-end tests, and the command that runs them, arrive in M2 (spec §11, §14);
-# until then the stack is unused by CI.
+# CI runs exactly the same command.
 
 services:
     mariadb:
@@ -39,3 +39,44 @@ services:
             interval: 5s
             timeout: 5s
             retries: 20
+
+    e2e:
+        image: rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
+        profiles: [e2e]
+        depends_on:
+            mariadb:
+                condition: service_healthy
+            minio:
+                condition: service_healthy
+        working_dir: /src
+        volumes:
+            - .:/src
+            - cargo-registry:/usr/local/cargo/registry
+            - e2e-target:/target
+        environment:
+            CARGO_TARGET_DIR: /target
+            # Fail instead of skipping when the variables below are missing.
+            E2E_REQUIRED: '1'
+            MARIADB_TEST_HOST: mariadb
+            MARIADB_TEST_PORT: '3306'
+            MARIADB_TEST_USER: root
+            MARIADB_TEST_PASSWORD: root
+            S3_TEST_ENDPOINT: http://minio:9000
+            S3_TEST_REGION: us-east-1
+            S3_TEST_KEY: minioadmin
+            S3_TEST_SECRET: minioadmin
+            S3_TEST_BUCKET: mariadb-backup-test
+            # For the test that drives the S3 store in-process.
+            AWS_ACCESS_KEY_ID: minioadmin
+            AWS_SECRET_ACCESS_KEY: minioadmin
+            AWS_EC2_METADATA_DISABLED: 'true'
+        command:
+            - sh
+            - -c
+            - >-
+                apk add -q musl-dev gcc g++ make mariadb-client
+                && cargo test --locked -p mariadb-backup-aws --test e2e -- --test-threads=4
+
+volumes:
+    cargo-registry:
+    e2e-target:

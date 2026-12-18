@@ -8,6 +8,18 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+age.workspace = true
+aws-config.workspace = true
+aws-sdk-s3.workspace = true
+mariadb-backup-aws-core.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

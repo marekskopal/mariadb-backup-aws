@@ -2,7 +2,9 @@ use secrecy::ExposeSecret;
 
 use super::*;
 
-const RECIPIENT: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+/// The post-quantum test recipient from the age crate's own test suite.
+const RECIPIENT: &str = include_str!("../../tests/data/pq-recipient.txt");
+const X25519_RECIPIENT: &str = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
 
 fn layer(pairs: &[(&str, &str)]) -> Layer {
     Layer::from_env(pairs.iter().copied()).unwrap()
@@ -43,7 +45,6 @@ fn defaults() {
     );
     assert_eq!(config.db.databases, Databases::All);
     assert_eq!(config.db.tls, Tls::Verify { ca: None });
-    assert_eq!(config.db.connect_timeout, Duration::from_secs(30));
     assert_eq!(config.s3.prefix.as_str(), "backup");
     assert_eq!(config.s3.sse, Sse::Aes256);
     assert_eq!(config.s3.endpoint, None);
@@ -136,7 +137,7 @@ fn encryption_is_explicit_in_both_directions() {
         config(&[("ENCRYPTION", "age"), ("AGE_RECIPIENTS", RECIPIENT)])
             .unwrap()
             .encryption,
-        Encryption::Age(RecipientsSource::Inline(vec![RECIPIENT.to_owned()])),
+        Encryption::Age(RecipientsSource::Inline(vec![RECIPIENT.trim().to_owned()])),
     );
     assert_eq!(
         config(&[
@@ -154,26 +155,30 @@ fn encryption_is_explicit_in_both_directions() {
     assert!(
         error(&[
             ("ENCRYPTION", "age"),
-            ("AGE_RECIPIENTS", "AGE-SECRET-KEY-1XYZ")
+            ("AGE_RECIPIENTS", "AGE-SECRET-KEY-PQ-1XYZ")
         ])
-        .contains("never the AGE-SECRET-KEY")
+        .contains("is a private key")
+    );
+    assert!(
+        error(&[("ENCRYPTION", "age"), ("AGE_RECIPIENTS", X25519_RECIPIENT)])
+            .contains("classic X25519 keys")
     );
     assert!(error(&[("ENCRYPTION", "yes")]).starts_with("ENCRYPTION "));
 }
 
 #[test]
 fn recipients_lists() {
-    let second = "age1lggyhqrw2nlhcxprm67z43rta597azn8gknawjehu9d9dl0jq3yqqvfafg";
+    let recipient = RECIPIENT.trim();
     assert_eq!(
-        parse_recipients(&format!("# ops\n{RECIPIENT}\n\n{second}, {RECIPIENT}"))
+        parse_recipients(&format!("# ops\n{recipient}\n\n{recipient}, {recipient}"))
             .unwrap()
             .len(),
         3,
     );
     assert!(parse_recipients("# only a comment\n").is_err());
-    assert!(parse_recipients("age1short").is_err());
+    assert!(parse_recipients("age1pq1short").is_err());
     assert!(
-        parse_recipients(&RECIPIENT.replace('q', "b")).is_err(),
+        parse_recipients(&recipient.replace('q', "b")).is_err(),
         "b is not bech32"
     );
 }

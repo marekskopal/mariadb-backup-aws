@@ -12,10 +12,18 @@ ignore = []
 [licenses]
 version = 2
 confidence-threshold = 0.9
+# Permissive licences only, all compatible with this project's MIT licence. ISC,
+# BSD-2/3-Clause and MIT-0 come in with aws-lc (the TLS crypto library) and RustCrypto;
+# Zlib with a small utility crate. Review a new crate before adding its licence here.
 allow = [
     "MIT",
+    "MIT-0",
     "Apache-2.0",
     "Unicode-3.0",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
 ]
 
 [bans]

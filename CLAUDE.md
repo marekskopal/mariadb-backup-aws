@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## State of the repository
 
-`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). **M0 and M1 are done** (skeleton, CI, image; the `core` crate, `config check`, fuzzing); next is M2, the pipeline.
+`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). **M0–M2 are done** (skeleton, CI, image; `core`, `config check`, fuzzing; the pipeline and the `backup` command, tested end to end); next is M3, retention and the remaining S3 features.
 
 v1 (PHP) lives on the **`1.x`** branch, which receives security fixes only. Do not port PHP code; port the lessons recorded below and in the spec.
 
@@ -33,10 +33,10 @@ cargo +nightly-2026-12-17 install cargo-fuzz --locked --version 0.13.2
 cd fuzz && cargo +nightly-2026-12-17 fuzz run <target> -- -max_total_time=60   # targets: cargo fuzz list
 ```
 
-End-to-end stack (MariaDB + MinIO), used by tests from M2 on:
+End-to-end suite (MariaDB 11.8 + MinIO; the tests run in the pinned Rust Alpine image because they need a MariaDB 11.4+ client):
 
 ```bash
-docker compose -f docker-compose.test.yml up -d --wait
+docker compose -f docker-compose.test.yml run --rm e2e
 docker compose -f docker-compose.test.yml down -v
 ```
 
@@ -45,7 +45,7 @@ docker compose -f docker-compose.test.yml down -v
 Cargo workspace (spec §9):
 
 - `crates/core` (`mariadb-backup-aws-core`): pure logic, no I/O. `config` (keys, layers, validation into a typed `Config`), `dump` (option allowlist, shell-word splitting, args, option file and its quoting), `naming` (object keys), `values` (durations, sizes).
-- `crates/pipeline` (`mariadb-backup-aws-pipeline`): `mariadb-dump` child → zstd → optional age → S3 multipart upload, and the commit protocol: the upload is completed only after `mariadb-dump` exits 0 with non-empty output, otherwise aborted.
+- `crates/pipeline` (`mariadb-backup-aws-pipeline`): `backup.rs` runs the `mariadb-dump` child (option file on its stdin, environment cleared except `PATH`), `encode.rs` compresses, encrypts and cuts parts on its own thread, sending them over a capacity-1 channel (the backpressure), and `store.rs`/`s3.rs` upload them. Commit protocol: the upload is completed only after `mariadb-dump` exits 0 with non-empty output; every other outcome aborts it. `tests.rs` covers each branch with `/bin/sh` scripts against an in-memory store.
 - `crates/cli` (package and binary `mariadb-backup-aws`): clap, config loading with file reads (`settings.rs`), logging, signals, scheduler, exit codes (spec §8.2). Keep it thin.
 
 ## Rules
@@ -58,7 +58,8 @@ Cargo workspace (spec §9):
 - Base images in the `Dockerfile` are pinned by tag **and** digest; bump both together.
 - Secrets never come from command-line flags or the config file, never reach logs, and are not inherited by the `mariadb-dump` child (spec §6).
 - `DB_DUMP_OPTIONS` is an allowlist of exact option names in `crates/core/src/dump.rs`. Never turn it into a denylist: MariaDB accepts option prefixes (`--result=` is `--result-file=`), `_` for `-` and `--loose-`/`--skip-` variants, so forbidden names can always be spelled another way.
-- The option file reaches `mariadb-dump` through its stdin (`--defaults-extra-file=/dev/stdin`); quoting is `dump::quote`, verified against a real server and fuzzed (`option_quote`).
+- The option file reaches `mariadb-dump` through its stdin (`--defaults-extra-file=/dev/stdin`); quoting is `dump::quote`, verified against a real server and fuzzed (`option_quote`). Only options every `[client]` program knows may go in it: `mariadb-dump` exits on an unknown one (that is why there is no connect timeout).
+- Encryption accepts post-quantum age recipients (`age1pq1…`) only; do not re-enable the age crate's `legacy` feature for X25519 encryption.
 
 ## Testing
 

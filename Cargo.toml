@@ -13,8 +13,17 @@ publish = false
 
 [workspace.dependencies]
 mariadb-backup-aws-core = { path = "crates/core" }
+mariadb-backup-aws-pipeline = { path = "crates/pipeline" }
 # Minimal feature set: no colour support (drops anstream and its terminal-detection
 # crates) and no "did you mean" suggestions (drops strsim).
+age = { version = "0.13", default-features = false }
+aws-config = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
+getrandom = "0.4"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "process", "io-util", "time", "signal", "sync"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std", "ansi"] }
+zstd = { version = "0.14", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 secrecy = "0.10"

@@ -35,7 +35,6 @@ keys! {
     DbDumpOptions => "DB_DUMP_OPTIONS",
     DbTls => "DB_TLS",
     DbTlsCa => "DB_TLS_CA",
-    DbConnectTimeout => "DB_CONNECT_TIMEOUT",
     S3Bucket => "S3_BUCKET",
     S3Prefix => "S3_PREFIX",
     AwsRegion => "AWS_REGION",

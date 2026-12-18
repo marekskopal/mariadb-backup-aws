@@ -112,7 +112,6 @@ impl Flags {
 /// The configuration with the files it points at already read.
 pub struct Loaded {
     pub config: Config,
-    #[expect(dead_code, reason = "read by the backup pipeline (M2)")]
     pub password: SecretString,
     /// age recipients when encryption is on.
     pub recipients: Option<Vec<String>>,

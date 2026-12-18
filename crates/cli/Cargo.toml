@@ -14,8 +14,20 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+getrandom.workspace = true
+jiff.workspace = true
 mariadb-backup-aws-core.workspace = true
+mariadb-backup-aws-pipeline.workspace = true
 secrecy.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+age.workspace = true
+aws-sdk-s3.workspace = true
+tokio.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true

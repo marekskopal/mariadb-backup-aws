@@ -5,7 +5,8 @@
 
 FROM rust:1.100.1-alpine3.25@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 AS build
 
-RUN apk add --no-cache musl-dev
+# C toolchain for the zstd and aws-lc (TLS crypto) libraries, linked statically.
+RUN apk add --no-cache musl-dev gcc g++ make
 
 WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./

@@ -1,8 +1,10 @@
 //! Command-line entrypoint of mariadb-backup-aws (spec §4.1).
 //!
-//! `config check` validates the configuration; the remaining commands are not
-//! implemented yet and exit with code 1.
+//! `backup` and `config check` are implemented; the remaining commands exit with
+//! code 1 until their milestone.
 
+mod backup;
+mod logging;
 mod settings;
 
 use std::path::PathBuf;
@@ -10,10 +12,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-/// Exit code for an unexpected internal error, and for commands not implemented yet.
-const EXIT_INTERNAL: u8 = 1;
-/// Exit code for a configuration error (spec §8.2).
-const EXIT_CONFIG: u8 = 2;
+use crate::backup::{EXIT_CONFIG, EXIT_INTERNAL};
 
 #[derive(Debug, Parser)]
 #[command(name = "mariadb-backup-aws", version, about)]
@@ -78,6 +77,16 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Command::Backup => match settings::load(&cli.flags, std::env::vars_os()) {
+            Ok(loaded) => {
+                logging::init(loaded.config.log_format, loaded.config.log_level);
+                backup::run(loaded)
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(EXIT_CONFIG)
+            }
+        },
         Command::Config {
             command: ConfigCommand::Check,
         } => match settings::load(&cli.flags, std::env::vars_os()) {
