@@ -11,14 +11,6 @@ use PHPUnit\Framework\TestCase;
 #[CoversClass(MariaDbDump::class)]
 final class MariaDbDumpTest extends TestCase
 {
-    public function testConstruct(): void
-    {
-        $this->expectNotToPerformAssertions();
-
-        $dump = $this->createDump('database');
-        unset($dump);
-    }
-
     public function testCreateDumpCommandWithSingleDatabase(): void
     {
         $dump = $this->createDump('app');
