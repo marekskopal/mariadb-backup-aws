@@ -4,7 +4,7 @@ members = ["crates/core", "crates/pipeline", "crates/cli"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "2.0.0-alpha.0"
+version = "2.0.0-rc.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"

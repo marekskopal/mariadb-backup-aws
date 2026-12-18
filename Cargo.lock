@@ -1704,7 +1704,7 @@ dependencies = [
 
 [[package]]
 name = "mariadb-backup-aws"
-version = "2.0.0-alpha.0"
+version = "2.0.0-rc.1"
 dependencies = [
  "age",
  "aws-sdk-s3",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "mariadb-backup-aws-core"
-version = "2.0.0-alpha.0"
+version = "2.0.0-rc.1"
 dependencies = [
  "jiff",
  "secrecy",
@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "mariadb-backup-aws-pipeline"
-version = "2.0.0-alpha.0"
+version = "2.0.0-rc.1"
 dependencies = [
  "age",
  "aws-config",

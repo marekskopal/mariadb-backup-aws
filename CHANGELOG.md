@@ -7,7 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-v2.0.0 is a rewrite from scratch in Rust; see [docs/v2/SPEC.md](docs/v2/SPEC.md). v1 is
+## [2.0.0-rc.1] - 2026-12-19
+
+First release candidate of v2. v2.0.0 is a rewrite from scratch in Rust; see [docs/v2/SPEC.md](docs/v2/SPEC.md). v1 is
 maintained on the `1.x` branch for security fixes only.
 
 ### Changed
