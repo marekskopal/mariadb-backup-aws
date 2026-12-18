@@ -1,0 +1,373 @@
+# mariadb-backup-aws v2.0.0 — Specification
+
+| | |
+|---|---|
+| Status | Draft, for review (Q1, Q2, Q5 and the encryption default decided 2026-12-18) |
+| Target | v2.0.0, a full rewrite in Rust; nothing carries over from the v1 PHP code base |
+| Date | 2026-12-18 |
+
+---
+
+## 1. Goals
+
+1. **Security first.** A compromised backup host must not be able to read old backups or destroy them. With client-side encryption switched on, a leaked bucket exposes no data.
+2. **Correctness over convenience.** A failed or partial dump must never become a "successful" backup, and a backup must never be overwritten or silently rotated out.
+3. **Low resource use.** Memory use is bounded and independent of database size, and no dump is ever written to local disk. A small static binary and a minimal image.
+4. **Simple to operate.** One binary, one process, configured through environment variables, flags or a file.
+
+### Non-goals (v2.0.0)
+
+- Physical or incremental backups (`mariadb-backup` / binlog streaming).
+- Writing our own SQL dumper. `mariadb-dump` remains the source of truth for dump correctness.
+- Storage backends other than S3 and S3-compatible servers (MinIO, Ceph, R2, …).
+- A web UI.
+
+---
+
+## 2. Threat model
+
+| # | Threat | Mitigation in v2 |
+|---|---|---|
+| T1 | The bucket is leaked or made public by mistake | Optional client-side **age** encryption to a public key (§6.3), off by default as in v1. **With it off, T1 is not mitigated**: SSE-S3/KMS (always on) only protects the disks at AWS, not a bucket readable by the wrong principal. The docs recommend switching encryption on. |
+| T2 | The backup host is compromised and the attacker reads its stored backups | The IAM policy grants no `s3:GetObject` (§7.3), so the host's credentials cannot download backups. With encryption on, the host also holds **only the public key**, so even downloaded backups stay unreadable. |
+| T3 | Ransomware or an attacker uses the tool's AWS credentials to delete backups | The default IAM policy has **no `s3:DeleteObject`**. Retention is done by S3 (Lifecycle), with optional Object Lock (§7). |
+| T4 | Credentials leak through `ps`, `/proc/*/cmdline`, logs or core dumps | No secrets on the command line. The DB password reaches `mariadb-dump` through an in-memory option file (§6.2). Secrets are wrapped in `secrecy`/`zeroize`, and the process disables core dumps (`PR_SET_DUMPABLE=0`). |
+| T5 | The plaintext dump is left on disk | Nothing touches disk; the dump is streamed straight into the upload (§5). |
+| T6 | A failed dump is uploaded as an empty or partial backup (regression of v0.2.0) | The multipart upload is **completed only after** `mariadb-dump` exits 0 and has produced non-empty output. Otherwise the upload is aborted (§5.2). |
+| T7 | A new backup overwrites an existing object | Conditional write `If-None-Match: *` plus a random suffix in the key. |
+| T8 | Network attacker (MITM) on the DB or S3 connection | rustls only. TLS to S3 is mandatory, and TLS to the DB is verified by default (§6.4). |
+| T9 | Bucket sniping or an attacker-controlled bucket with the same name | `ExpectedBucketOwner` (an AWS account ID) is sent on every request when configured. |
+| T10 | Supply-chain compromise (crates, base image, CI) | `Cargo.lock` is committed, plus `cargo-deny`, `cargo-audit`, a minimal feature set, pinned image digests, signed images, SBOM and provenance (§10). |
+| T11 | Memory-safety bugs | `#![forbid(unsafe_code)]` in our crate. Unsafe code in dependencies is reviewed and kept to a small set (§9). |
+| T12 | Silent stoppage: backups quietly stop and lifecycle expiration deletes the old ones | Heartbeat ping on success and failure (§8.3) and non-zero exit codes. The retention design accounts for it (§7.2). |
+| T13 | Misconfiguration (e.g. a retention of 0 deletes everything) | Strict typed config validation. Unknown keys are rejected. Count-based retention must be ≥ 1. |
+
+**Trusted:** the operator who writes the config, the `mariadb-dump` binary in the image, and AWS IAM.
+**Out of scope:** an attacker who already has root on the MariaDB server itself.
+
+---
+
+## 3. Technology
+
+| Concern | Choice | Why |
+|---|---|---|
+| Language | Rust (stable, edition 2024, MSRV pinned in `Cargo.toml`) | Memory safety without a GC, small RAM footprint, single binary |
+| Async runtime | `tokio` (rt-multi-thread, minimal features) | Required by the AWS SDK |
+| S3 | `aws-sdk-s3` + `aws-config`, `default-features = false`, rustls | Official SDK, standard credential chain |
+| TLS | `rustls` (aws-lc-rs provider); **no OpenSSL** in our binary | Memory-safe TLS; FIPS option via aws-lc |
+| Encryption (optional) | `age` (X25519 recipients; passphrase-free) | Audited format, public-key only on the host, streaming |
+| Compression | `zstd` (bindings to libzstd) | Faster and smaller than gzip. The C dependency is accepted: libzstd is widely used and fuzzed |
+| CLI | `clap` (derive) | |
+| Config file | `serde` + `toml`, `deny_unknown_fields` | |
+| Secrets | `secrecy`, `zeroize` | Redacted `Debug`, wiped on drop |
+| Logging | `tracing` + `tracing-subscriber` (text or JSON) | |
+| Errors | `thiserror` (library part), `anyhow` only in `main` | |
+| Scheduling | `croner` or `cron` crate | Built-in schedule mode, so supercronic and supervisord are no longer needed |
+| Heartbeat HTTP | `reqwest` (rustls, no default features) | Reuses the same TLS stack. Revisit if its dependency tree is too heavy (§13) |
+| Time | `jiff` | |
+
+---
+
+## 4. Functional scope
+
+### 4.1 Commands
+
+```
+mariadb-backup-aws backup            # one-shot backup (default for cron / k8s CronJob / ECS scheduled task)
+mariadb-backup-aws run               # long-running: performs `backup` on BACKUP_SCHEDULE (cron expr), single process
+mariadb-backup-aws list              # list backups under the prefix (key, size, date)
+mariadb-backup-aws restore <key|latest> [--identity FILE] [-o FILE|-]
+                                     # download → decrypt → decompress → stdout/file (needs the private key for encrypted backups)
+mariadb-backup-aws keygen            # print a fresh age keypair (convenience; key must be stored offline)
+mariadb-backup-aws config check      # validate config + connectivity (DB login, bucket access) without dumping
+mariadb-backup-aws --version
+```
+
+`restore` runs on an operator's machine, never on the backup host: it needs `s3:GetObject`, which the backup host's credentials do not have, and for encrypted backups the private key, which must never live where backups are made. It detects encryption from the object metadata and the `.age` suffix.
+
+### 4.2 Dump scope (same as v1)
+
+- One database, a comma-separated list (`--databases`), or all databases when none is given (`--all-databases`).
+- Default flags: `--single-transaction --routines --events --triggers` plus `--hex-blob --default-character-set=utf8mb4`.
+- `DB_DUMP_OPTIONS` appends extra flags. **Options that would break the pipeline or the credential handling are rejected**: `--result-file`, `-r`, `--tab`, `-T`, `--defaults-file`, `--defaults-extra-file`, `--no-defaults`, `--password`, `-p`, `--user`, `--host`, `--port`, `--socket`. The option string is parsed with shell-word rules (quotes are honoured) but is **never** run through a shell.
+
+### 4.3 Object layout
+
+```
+{prefix}/{YYYY-MM-DD}/{YYYY-MM-DDTHH-MM-SSZ}_{8 hex random}.sql.zst        # encryption off (default)
+{prefix}/{YYYY-MM-DD}/{YYYY-MM-DDTHH-MM-SSZ}_{8 hex random}.sql.zst.age    # encryption on
+```
+
+- Times are UTC (v1 used local time, so the dates were ambiguous).
+- Object metadata: `x-amz-meta-format: 2`, `x-amz-meta-tool-version`, `x-amz-meta-compression: zstd`, `x-amz-meta-encryption: none|age`, `x-amz-meta-databases` (only when `BACKUP_METADATA_DATABASES=true`; off by default, because database names can themselves be sensitive).
+- Checksum: `ChecksumAlgorithm=SHA256` on every part, plus a full-object checksum, so S3 verifies integrity on upload.
+
+---
+
+## 5. Backup pipeline
+
+### 5.1 Data flow
+
+```
+mariadb-dump (child, no shell)
+    │ stdout (pipe)
+    ▼
+zstd encoder (level 3 default, optional multithread)
+    ▼
+age encryptor (1..n recipients) — only when ENCRYPTION=age, otherwise skipped
+    ▼
+part buffer (PART_SIZE, default 16 MiB) ──► UploadPart (≤ UPLOAD_CONCURRENCY in flight, default 2)
+                                              with SHA-256 checksum per part
+```
+
+- Peak memory ≈ `PART_SIZE × (UPLOAD_CONCURRENCY + 1)` plus the zstd window ≈ **~60 MiB with the defaults**, regardless of database size.
+- Backpressure: when the upload is slower, the pipe to `mariadb-dump` fills and the dump blocks. Nothing is buffered without limit.
+- S3 allows at most 10,000 parts. With 16 MiB parts that is about 156 GiB compressed per backup. The part size can be configured. The tool fails before starting if `BACKUP_MAX_SIZE` would not fit.
+
+### 5.2 Commit protocol (the core correctness rule)
+
+1. `CreateMultipartUpload` with `If-None-Match: *`, SSE and the checksum algorithm.
+2. Stream the parts.
+3. When `mariadb-dump` exits:
+   - exit code ≠ 0, **or** zero bytes of dump output, **or** stderr containing a fatal pattern → `AbortMultipartUpload`, exit with code `3`.
+   - otherwise flush the encryptor (if any) and the compressor, upload the final part, then `CompleteMultipartUpload`.
+4. The object becomes visible **only** at `CompleteMultipartUpload`. A failure at any point before that leaves no backup object behind.
+5. On SIGTERM or SIGINT: kill the child, abort the upload, exit with code `130` or `143`.
+6. Safety net in case the abort itself fails (crash, OOM kill): the documented bucket setup includes a Lifecycle rule `AbortIncompleteMultipartUpload: 1 day`.
+
+### 5.3 Timeouts and retries
+
+- `BACKUP_TIMEOUT` (default `6h`) is a hard limit on the whole run. When it is reached, the run is aborted as described above.
+- Per-request retries use the AWS SDK's standard retry mode (exponential backoff, 5 attempts). A part is retried from its in-memory buffer.
+- `mariadb-dump` connect timeout: `DB_CONNECT_TIMEOUT` (default `30s`).
+
+---
+
+## 6. Security design details
+
+### 6.1 Secrets sources (in order of preference)
+
+| Secret | Preferred | Also accepted | Removed in v2 |
+|---|---|---|---|
+| AWS credentials | Default credential chain: IAM role (EC2 instance profile, ECS task role, EKS IRSA / Pod Identity), SSO, `AWS_PROFILE` | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` env | `--aws-access-key`, `--aws-secret` flags; `AWS_ACCESS_KEY` (non-standard name) |
+| DB password | `DB_PASSWORD_FILE` (Docker / k8s secret mount) | `DB_PASSWORD` env | `--password` / `-p` flag |
+| age recipients | `AGE_RECIPIENTS` (public keys, not secret) or `AGE_RECIPIENTS_FILE` | — | — |
+
+Command-line flags are visible to every user on the host, so secrets are never accepted as flags.
+
+### 6.2 Handing the password to `mariadb-dump`
+
+- On Linux: create a `memfd` (or a pipe) holding the option file and pass `--defaults-extra-file=/proc/self/fd/N` to the child, with the fd inherited. The password never touches a filesystem. **To verify in the prototype:** that the MariaDB client accepts an fd path and does not reject it under its permission checks.
+- Fallback (and on non-Linux systems): a `0600` file in a private `0700` directory under `$XDG_RUNTIME_DIR` or a tmpfs, deleted on drop (RAII guard).
+- Option-file quoting keeps the v1 test cases: a password containing `"`, `\`, `#`, `'` and a trailing space must work.
+
+### 6.3 Encryption
+
+- **Optional, off by default**, matching v1 (which uploads plaintext gzip with SSE only). Switched on with `ENCRYPTION=age`.
+- The setting is explicit, and a half-configured state is a configuration error in both directions: `ENCRYPTION=age` without any recipient fails, and recipients set while `ENCRYPTION=none` also fail. A typo therefore cannot silently produce unencrypted backups.
+- When encryption is off, every run logs one `info` line saying so, and `config check` prints a recommendation to switch it on.
+- Several recipients are supported, e.g. an "ops" key and an offline "break-glass" key.
+- SSE is still applied on top: `S3_SSE=AES256` (default) or `aws:kms` with `S3_SSE_KMS_KEY_ID`.
+- The documentation covers key handling: generate the key offline, store the identity file in a password manager or HSM, and test restores.
+
+### 6.4 Transport
+
+- S3: HTTPS only. An `http://` endpoint is rejected unless `S3_ALLOW_INSECURE_ENDPOINT=true`, which is meant only for local MinIO tests and logs a warning on every run.
+- DB: `DB_TLS = verify` (default; server certificate checked against `DB_TLS_CA` or the system roots), `required` (encrypted, not verified), or `disabled` (explicit opt-out, logs a warning on every run). The value maps to `mariadb-dump`'s `--ssl`, `--ssl-ca` and `--ssl-verify-server-cert`.
+
+### 6.5 Process hardening
+
+- `#![forbid(unsafe_code)]` in all first-party crates.
+- No core dumps (`prctl(PR_SET_DUMPABLE, 0)` and `RLIMIT_CORE=0`), applied through a vetted crate (`rustix`), not hand-written FFI.
+- Starting as root is refused unless `ALLOW_ROOT=true`.
+- `umask 077` at start-up.
+- The child gets an explicitly built, minimal environment: only `PATH`, `LANG` and `TZ`, nothing else inherited. In particular, `AWS_*` and `DB_PASSWORD` are not passed to `mariadb-dump`.
+- Logs never contain secrets (`SecretString` redacts them), and object keys are logged without bucket credentials.
+
+---
+
+## 7. Retention
+
+### 7.1 Modes
+
+| `RETENTION_MODE` | Who deletes | IAM needs `DeleteObject` | Notes |
+|---|---|---|---|
+| `lifecycle` **(default)** | S3 Lifecycle rule (`Expiration: N days` on the prefix) | **No** | The tool only checks at start-up that a matching rule exists (`GetBucketLifecycleConfiguration`) and warns if not. |
+| `count` | The tool, as in v1: keep the newest `RETENTION_COUNT` objects (paginated listing, sorted by `LastModified`) | Yes | For S3-compatible servers without Lifecycle support. Deletes run **only after** a successful upload, never delete the object just uploaded, and only touch keys matching the v2 naming pattern. |
+
+Optional on top of either mode: **Object Lock** (`S3_OBJECT_LOCK_MODE=GOVERNANCE|COMPLIANCE`, `S3_OBJECT_LOCK_DAYS`). Every uploaded object then gets a retain-until date, so not even the bucket owner's credentials (COMPLIANCE mode) can delete it early. The bucket must have been created with Object Lock enabled.
+
+### 7.2 The "silent stoppage" problem
+
+Age-based Lifecycle expiration keeps deleting old backups even when new ones have stopped arriving. After N days of unnoticed failures, nothing is left. Mitigations:
+
+1. The heartbeat (§8.3) is a documented, strongly recommended part of the setup.
+2. The documented Lifecycle rule uses a longer window than the restore objective (e.g. 35 days for a 30-day policy).
+3. Considered and deferred (Q1, §13): an alternative retention mode `versioned`, which writes to one stable key per database set in a bucket with versioning and uses a Lifecycle `NoncurrentVersionExpiration` with `NewerNoncurrentVersions = N`. S3 then keeps the newest N versions **regardless of their age**, never deletes the current one, and the tool still needs no delete permission.
+
+### 7.3 Reference IAM policy (lifecycle mode)
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": ["s3:PutObject", "s3:AbortMultipartUpload"],
+      "Resource": "arn:aws:s3:::BUCKET/PREFIX/*" },
+    { "Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": "arn:aws:s3:::BUCKET",
+      "Condition": { "StringLike": { "s3:prefix": ["PREFIX/*"] } } },
+    { "Effect": "Allow", "Action": ["s3:GetLifecycleConfiguration"], "Resource": "arn:aws:s3:::BUCKET" }
+  ]
+}
+```
+
+No `GetObject` and no `DeleteObject`, so the backup host can neither read nor delete backups. `restore` uses separate, operator-held credentials.
+
+---
+
+## 8. Configuration and operations
+
+### 8.1 Configuration
+
+Precedence: **CLI flag > environment variable > config file (`--config FILE` / `CONFIG_FILE`) > default.** Every value is validated into typed structures before any work starts. Invalid config exits with code `2` and a message that names the offending key.
+
+| Env | Flag | Default | Notes |
+|---|---|---|---|
+| `DB_HOST` | `--db-host` | required | |
+| `DB_PORT` | `--db-port` | `3306` | |
+| `DB_SOCKET` | `--db-socket` | — | Mutually exclusive with host |
+| `DB_USER` | `--db-user` | required | |
+| `DB_PASSWORD_FILE` / `DB_PASSWORD` | — | required (one of them) | §6.1 |
+| `DB_DATABASES` | `--db-databases` | all | Comma-separated |
+| `DB_DUMP_OPTIONS` | `--db-dump-options` | — | Denylist in §4.2 |
+| `DB_TLS`, `DB_TLS_CA` | `--db-tls`, `--db-tls-ca` | `verify` | |
+| `DB_CONNECT_TIMEOUT` | | `30s` | |
+| `S3_BUCKET` | `--s3-bucket` | required | |
+| `S3_PREFIX` | `--s3-prefix` | `backup` | |
+| `AWS_REGION` | `--aws-region` | from chain | |
+| `S3_ENDPOINT` | `--s3-endpoint` | AWS | Enables path-style addressing, as in v1 |
+| `S3_EXPECTED_BUCKET_OWNER` | | — | Strongly recommended on AWS |
+| `S3_SSE`, `S3_SSE_KMS_KEY_ID` | | `AES256` | |
+| `S3_OBJECT_LOCK_MODE`, `S3_OBJECT_LOCK_DAYS` | | off | |
+| `ENCRYPTION` | `--encryption` | `none` | `none` or `age` (§6.3) |
+| `AGE_RECIPIENTS` / `AGE_RECIPIENTS_FILE` | `--age-recipient` (repeatable) | — | Required when `ENCRYPTION=age`, rejected otherwise. Public keys only |
+| `COMPRESSION_LEVEL` | | `3` | zstd levels 1–19 |
+| `PART_SIZE`, `UPLOAD_CONCURRENCY` | | `16MiB`, `2` | |
+| `RETENTION_MODE`, `RETENTION_COUNT` | | `lifecycle`, — | |
+| `BACKUP_SCHEDULE` | `--schedule` | — | Required for `run`; cron expression in UTC |
+| `BACKUP_TIMEOUT` | | `6h` | |
+| `HEARTBEAT_URL` | | — | §8.3 |
+| `LOG_FORMAT` | `--log-format` | `text` | `text` or `json` |
+| `LOG_LEVEL` | | `info` | |
+
+### 8.2 Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Backup completed |
+| 2 | Configuration error |
+| 3 | Dump failed (nothing uploaded) |
+| 4 | Upload failed (upload aborted) |
+| 5 | Retention step failed (the backup itself **is** stored) |
+| 130 / 143 | Interrupted (SIGINT / SIGTERM) |
+
+### 8.3 Heartbeat
+
+When `HEARTBEAT_URL` is set (a healthchecks.io / Uptime Kuma style URL), the tool sends `GET {url}/start` before the run, `GET {url}` on success and `GET {url}/fail` on failure. A failed heartbeat request is logged but never fails the backup itself. In `run` mode, a missed schedule is therefore detected by the external monitor.
+
+### 8.4 `run` mode
+
+- Single process, no supervisord or crond. It runs as PID 1 in the container, with correct signal handling and reaping of child processes.
+- Runs never overlap: if the previous run is still going, the tick is skipped and logged.
+- Optional `--run-on-start`.
+
+---
+
+## 9. Code structure
+
+```
+Cargo workspace
+├── crates/core        # pure logic, no I/O: config parsing/validation, option-file escaping,
+│                      # dump-arg building + denylist, key naming, retention selection
+├── crates/pipeline    # dump child process, zstd+age stream, multipart uploader, commit protocol
+└── crates/cli         # clap, tracing, signals, scheduler, exit codes (thin)
+```
+
+- Lints: `clippy::pedantic` and `clippy::unwrap_used`, `expect_used`, `panic`, `indexing_slicing` and `arithmetic_side_effects` denied in non-test code; `rustfmt` checked in CI.
+- `overflow-checks = true` in the release profile, plus `panic = "abort"`, `lto = "fat"`, `codegen-units = 1`, `strip = true`.
+- Traits around S3 and the process runner, so the pipeline can be unit-tested with fakes (e.g. "dump exits 1 after 3 parts → abort called, complete never called").
+
+---
+
+## 10. Build, supply chain and distribution
+
+- **`Cargo.lock` is committed.** v1's uncommitted `composer.lock` is how the `add()` / console 8 breakage shipped.
+- `cargo build --locked` everywhere.
+- `cargo-deny` (advisories, licenses, banned crates, crates.io as the only source, duplicate versions) and `cargo-audit` run in CI and nightly.
+- Dependency updates through Renovate or Dependabot. Each new crate gets a short review note in its PR (maintainer, unsafe usage, download count).
+- Artifacts:
+  - Static `x86_64` and `aarch64` Linux musl binaries on GitHub Releases, with SHA-256 sums and **cosign** signatures.
+  - Docker image (multi-arch) on Docker Hub (and GHCR), signed with cosign, with an **SBOM** (CycloneDX) and **SLSA provenance** attestation.
+  - Publishing to crates.io is optional (Q4).
+- Base image: **Alpine** (decided, Q2) with only the `mariadb-client` package for `mariadb-dump` and its libraries, plus the static musl binary. Run as non-root UID `65532`, digest-pinned `FROM`, the `apk` cache removed. Alpine keeps a shell; that is accepted in exchange for a maintained `mariadb-client` package.
+- Recommended runtime settings (documented in the Compose and k8s examples): `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` only if the memfd path is unavailable, memory limit `128m`.
+
+---
+
+## 11. Testing
+
+| Layer | What it covers |
+|---|---|
+| Unit (`core`) | Config precedence and validation, option-file escaping (property tests with `proptest`), dump-arg denylist, key naming, retention selection |
+| Pipeline (fakes) | Commit protocol: abort on non-zero exit, on empty output, on timeout and on a signal; complete only when everything succeeded; backpressure bound |
+| Fuzz (`cargo-fuzz`) | Config file parser, `DB_DUMP_OPTIONS` shell-word parser |
+| Binary (`assert_cmd`) | The real binary starts, parses `--help` and config errors, returns the documented exit codes (the successor of v1's entrypoint test) |
+| End-to-end (Docker Compose: MariaDB + MinIO) | Full backup, then `restore`, then diff against the source, both with encryption off and on; a failed dump uploads nothing; the password canary (`"`, `\`, `#`, trailing space); count-mode rotation; `If-None-Match` collision; DB TLS verify |
+| Image smoke | The built image runs `--version` and `config check` before it is pushed (keeps v1's `docker-smoke` job) |
+
+Targets: `core` has ~100 % line coverage. A test fails if peak RSS during a 1 GiB synthetic dump exceeds 96 MiB.
+
+---
+
+## 12. Migration from v1
+
+- Old backups (`.sql.gz`, unencrypted) stay readable with `gunzip`. v2 neither touches nor rotates them: retention only matches the v2 key pattern.
+- Renamed or removed settings (v2 fails with an explicit "renamed to X" message):
+  - `AWS_ACCESS_KEY` → `AWS_ACCESS_KEY_ID`
+  - `AWS_BUCKET` → `S3_BUCKET`
+  - `AWS_ROOT_PATH` → `S3_PREFIX`
+  - `AWS_ENDPOINT` → `S3_ENDPOINT`
+  - `DB_DATABASE` → `DB_DATABASES`
+  - `AWS_MAX_BACKUPS` → `RETENTION_MODE=count` + `RETENTION_COUNT`
+  - Secret flags: removed (§6.1)
+- No new mandatory settings. Client-side encryption is opt-in (`ENCRYPTION=age` + `AGE_RECIPIENTS`), and the migration guide recommends switching it on.
+- `MIGRATION.md` will include a step-by-step guide: generate the key, set the IAM policy, add the Lifecycle rule, switch the image tag.
+- The Packagist package is marked abandoned in favour of the binary and the image once v2 is stable.
+
+---
+
+## 13. Open questions
+
+| # | Question | Proposal |
+|---|---|---|
+| Q1 | Retention default: `lifecycle` (dated keys, age-based) or `versioned` (stable key, count-based by S3, §7.2)? | **Decided:** `lifecycle` (age-based) is the default, `count` stays available; `versioned` is not planned for 2.0 |
+| Q2 | Base image for `mariadb-dump`: Alpine (`mariadb-client`), Wolfi/Chainguard, or Debian distroless plus copied libs? | **Decided:** Alpine (§10) |
+| Q3 | Does `mariadb-dump` accept `--defaults-extra-file=/proc/self/fd/N` (memfd)? | Spike in milestone M1 |
+| Q4 | Publish to crates.io as well? | Not for 2.0 |
+| Q5 | Same repository (a `v2` branch, then `main`) or a new repository? | **Decided:** this repository. The current `main` (v1.0.2) becomes the `1.x` maintenance branch for security fixes only; v2 is developed on `main` and tagged `v2.0.0` |
+| Q6 | Heartbeat: `reqwest` or something lighter (`ureq` + rustls)? | Measure dependency count in M1 |
+| Q7 | Is `DB_TLS=verify` as the default too strict for Docker-internal networks? | Keep `verify`; the docs show the one-line opt-out |
+| Q8 | Client-side encryption on or off by default? | **Decided:** off by default, configurable (§6.3), matching v1 |
+
+---
+
+## 14. Milestones
+
+| | Scope | Exit criteria |
+|---|---|---|
+| M0 | Branch `1.x` from the current `main`; workspace skeleton, CI (fmt, clippy, deny, audit, test), release profile, Compose test stack | Green CI on an empty binary |
+| M1 | Spikes Q3, Q6, Alpine image size and CVE baseline; `core` crate (config, escaping, args, naming) | Unit tests plus fuzz targets running |
+| M2 | Pipeline: dump → zstd → (optional age) → multipart, commit protocol, signals, timeouts | E2E: backup, restore and diff; failed dump leaves nothing behind |
+| M3 | Retention (`lifecycle` check, `count`), Object Lock, SSE-KMS, ExpectedBucketOwner | E2E rotation and lock tests |
+| M4 | `run` mode, heartbeat, `list`, `restore`, `keygen`, `config check` | Binary tests for every command and exit code |
+| M5 | Hardened image, cosign, SBOM, provenance, docs (`README`, `MIGRATION.md`, IAM and Lifecycle templates) | Image smoke test; peak RSS test passes |
+| M6 | `2.0.0-rc.1` in staging alongside v1 for 2 weeks, with restore drills | Restored data matches; tag `v2.0.0` |
