@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## State of the repository
 
-`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). The current milestone is **M0 done** (workspace skeleton, CI, image); next is M1.
+`main` is **v2.0.0 in development**: a rewrite from scratch in Rust. The spec is `docs/v2/SPEC.md` and is the source of truth for scope, security design and milestones (§14). **M0 and M1 are done** (skeleton, CI, image; the `core` crate, `config check`, fuzzing); next is M2, the pipeline.
 
 v1 (PHP) lives on the **`1.x`** branch, which receives security fixes only. Do not port PHP code; port the lessons recorded below and in the spec.
 
@@ -26,6 +26,13 @@ cargo deny check                      # needs git in the container: apk add git
 docker build -t mariadb-backup-aws .  # image smoke: docker run --rm mariadb-backup-aws --version
 ```
 
+Fuzzing needs nightly and libFuzzer, so `fuzz/` is a separate crate outside the workspace, run in the Debian-based Rust image (AddressSanitizer does not support musl). CI pins the nightly in `.github/workflows/fuzz.yml`:
+
+```bash
+cargo +nightly-2026-12-17 install cargo-fuzz --locked --version 0.13.2
+cd fuzz && cargo +nightly-2026-12-17 fuzz run <target> -- -max_total_time=60   # targets: cargo fuzz list
+```
+
 End-to-end stack (MariaDB + MinIO), used by tests from M2 on:
 
 ```bash
@@ -37,9 +44,9 @@ docker compose -f docker-compose.test.yml down -v
 
 Cargo workspace (spec §9):
 
-- `crates/core` (`mariadb-backup-aws-core`): pure logic, no I/O. Config, option-file escaping, dump args and the option denylist, key naming, retention selection.
+- `crates/core` (`mariadb-backup-aws-core`): pure logic, no I/O. `config` (keys, layers, validation into a typed `Config`), `dump` (option allowlist, shell-word splitting, args, option file and its quoting), `naming` (object keys), `values` (durations, sizes).
 - `crates/pipeline` (`mariadb-backup-aws-pipeline`): `mariadb-dump` child → zstd → optional age → S3 multipart upload, and the commit protocol: the upload is completed only after `mariadb-dump` exits 0 with non-empty output, otherwise aborted.
-- `crates/cli` (package and binary `mariadb-backup-aws`): clap, logging, signals, scheduler, exit codes (spec §8.2). Keep it thin.
+- `crates/cli` (package and binary `mariadb-backup-aws`): clap, config loading with file reads (`settings.rs`), logging, signals, scheduler, exit codes (spec §8.2). Keep it thin.
 
 ## Rules
 
@@ -49,7 +56,9 @@ Cargo workspace (spec §9):
 - New dependencies must pass `cargo deny check`; add a licence to `deny.toml` only after checking the crate.
 - GitHub Actions are pinned by commit SHA with the release in a comment; workflows default to `permissions: contents: read`.
 - Base images in the `Dockerfile` are pinned by tag **and** digest; bump both together.
-- Secrets never come from command-line flags, never reach logs, and are not inherited by the `mariadb-dump` child (spec §6).
+- Secrets never come from command-line flags or the config file, never reach logs, and are not inherited by the `mariadb-dump` child (spec §6).
+- `DB_DUMP_OPTIONS` is an allowlist of exact option names in `crates/core/src/dump.rs`. Never turn it into a denylist: MariaDB accepts option prefixes (`--result=` is `--result-file=`), `_` for `-` and `--loose-`/`--skip-` variants, so forbidden names can always be spelled another way.
+- The option file reaches `mariadb-dump` through its stdin (`--defaults-extra-file=/dev/stdin`); quoting is `dump::quote`, verified against a real server and fuzzed (`option_quote`).
 
 ## Testing
 

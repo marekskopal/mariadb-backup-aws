@@ -3,3 +3,8 @@
 //! retention selection (spec §9).
 //!
 //! Everything here is deterministic and unit-testable without a database or S3.
+
+pub mod config;
+pub mod dump;
+pub mod naming;
+pub mod values;

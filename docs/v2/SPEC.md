@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft, for review (Q1, Q2, Q5 and the encryption default decided 2026-12-18) |
+| Status | Draft, for review (all open questions decided 2026-12-18; M0 and M1 done) |
 | Target | v2.0.0, a full rewrite in Rust; nothing carries over from the v1 PHP code base |
 | Date | 2026-12-18 |
 
@@ -58,13 +58,13 @@
 | Encryption (optional) | `age` (X25519 recipients; passphrase-free) | Audited format, public-key only on the host, streaming |
 | Compression | `zstd` (bindings to libzstd) | Faster and smaller than gzip. The C dependency is accepted: libzstd is widely used and fuzzed |
 | CLI | `clap` (derive) | |
-| Config file | `serde` + `toml`, `deny_unknown_fields` | |
+| Config file | `toml` (parse only) | Flat table, unknown keys rejected (§8.1) |
 | Secrets | `secrecy`, `zeroize` | Redacted `Debug`, wiped on drop |
 | Logging | `tracing` + `tracing-subscriber` (text or JSON) | |
 | Errors | `thiserror` (library part), `anyhow` only in `main` | |
 | Scheduling | `croner` or `cron` crate | Built-in schedule mode, so supercronic and supervisord are no longer needed |
-| Heartbeat HTTP | `reqwest` (rustls, no default features) | Reuses the same TLS stack. Revisit if its dependency tree is too heavy (§13) |
-| Time | `jiff` | |
+| Heartbeat HTTP | `hyper-util` + `hyper-rustls` | Already in the AWS SDK's dependency tree: **0 extra crates**, against 5 for `reqwest` or `ureq` (measured in M1, Q6) |
+| Time | `jiff` 1.x | |
 
 ---
 
@@ -89,7 +89,8 @@ mariadb-backup-aws --version
 
 - One database, a comma-separated list (`--databases`), or all databases when none is given (`--all-databases`).
 - Default flags: `--single-transaction --routines --events --triggers` plus `--hex-blob --default-character-set=utf8mb4`.
-- `DB_DUMP_OPTIONS` appends extra flags. **Options that would break the pipeline or the credential handling are rejected**: `--result-file`, `-r`, `--tab`, `-T`, `--defaults-file`, `--defaults-extra-file`, `--no-defaults`, `--password`, `-p`, `--user`, `--host`, `--port`, `--socket`. The option string is parsed with shell-word rules (quotes are honoured) but is **never** run through a shell.
+- `DB_DUMP_OPTIONS` appends extra flags, checked against an **allowlist** of exact long option names (`crates/core/src/dump.rs`). A denylist cannot work: MariaDB's option parser accepts any unambiguous prefix (`--result=x` is `--result-file=x`), `_` for `-`, and `--loose-`, `--skip-`, `--enable-`, `--disable-` and `--maximum-` variants. Short options are rejected; options taking a value must be written `--name=value`. Excluded on purpose: anything that redirects output or changes its format (`--result-file`, `--tab`, `--xml`, `--log-error`), changes how positional arguments are read (`--tables`), loads other option files or plugins (`--defaults-*`, `--plugin-dir`, `--default-auth`), overrides connection or TLS settings, or keeps going after an error (`--force`). The option string is parsed with shell-word rules (quotes are honoured) but is **never** run through a shell.
+- Databases are always passed as `--databases -- name…` (or `--all-databases`). Names must not start with `-`, and `--` ends option parsing in `mariadb-dump` (verified), so a name can never be read as an option. Unlike v1, a single database is also dumped with `--databases`, so the dump contains its `CREATE DATABASE` and `USE` statements.
 
 ### 4.3 Object layout
 
@@ -157,9 +158,9 @@ Command-line flags are visible to every user on the host, so secrets are never a
 
 ### 6.2 Handing the password to `mariadb-dump`
 
-- On Linux: create a `memfd` (or a pipe) holding the option file and pass `--defaults-extra-file=/proc/self/fd/N` to the child, with the fd inherited. The password never touches a filesystem. **To verify in the prototype:** that the MariaDB client accepts an fd path and does not reject it under its permission checks.
-- Fallback (and on non-Linux systems): a `0600` file in a private `0700` directory under `$XDG_RUNTIME_DIR` or a tmpfs, deleted on drop (RAII guard).
-- Option-file quoting keeps the v1 test cases: a password containing `"`, `\`, `#`, `'` and a trailing space must work.
+- **Decided (Q3, verified against MariaDB 11.8):** the option file is written to a pipe connected to the child's **stdin**, and the child gets `--defaults-extra-file=/dev/stdin`. `mariadb-dump` never reads stdin otherwise. The password touches neither the command line nor any filesystem, and the standard library does this without `unsafe` code or an extra crate. No temp-file fallback is needed.
+- The option file is a `[client]` section with `user`, `password`, `host` and `port` (or `socket`), `connect-timeout` and the TLS settings, so the argument list carries no connection details at all.
+- Quoting: every value is wrapped in `"`, with `\`, `"`, newline and carriage return escaped. Verified against the server with passwords containing `"`, `\`, `'`, `#`, `;`, `=`, `$(…)`, backticks, tabs, newlines, carriage returns, leading and trailing spaces and non-ASCII text. A raw newline breaks the file (it was v1's one gap). NUL is rejected. The `option_quote` fuzz target checks that the quoting round-trips through a model of MariaDB's reader and always stays on one line.
 
 ### 6.3 Encryption
 
@@ -173,7 +174,8 @@ Command-line flags are visible to every user on the host, so secrets are never a
 ### 6.4 Transport
 
 - S3: HTTPS only. An `http://` endpoint is rejected unless `S3_ALLOW_INSECURE_ENDPOINT=true`, which is meant only for local MinIO tests and logs a warning on every run.
-- DB: `DB_TLS = verify` (default; server certificate checked against `DB_TLS_CA` or the system roots), `required` (encrypted, not verified), or `disabled` (explicit opt-out, logs a warning on every run). The value maps to `mariadb-dump`'s `--ssl`, `--ssl-ca` and `--ssl-verify-server-cert`.
+- DB: `DB_TLS = verify` (default; server certificate checked against `DB_TLS_CA` or the system roots), `required` (encrypted, not verified), or `disabled` (explicit opt-out, logs a warning on every run). The value maps to `ssl`, `ssl-ca` and `ssl-verify-server-cert` / `skip-ssl-verify-server-cert` / `skip-ssl` in the option file.
+- **Decided (Q7):** `verify` stays the default. MariaDB ≥ 11.4 servers generate a self-signed certificate, and the 11.x client verifies it through the password ("zero-configuration TLS"). So `verify` works on Docker-internal networks without a CA file. Verified in M1: a password-authenticated user connects with verification on, and a passwordless user fails with `self-signed certificate`, which proves the check is real. Older servers without TLS need `DB_TLS_CA` or an explicit `DB_TLS=disabled`.
 
 ### 6.5 Process hardening
 
@@ -228,7 +230,9 @@ No `GetObject` and no `DeleteObject`, so the backup host can neither read nor de
 
 ### 8.1 Configuration
 
-Precedence: **CLI flag > environment variable > config file (`--config FILE` / `CONFIG_FILE`) > default.** Every value is validated into typed structures before any work starts. Invalid config exits with code `2` and a message that names the offending key.
+Precedence: **CLI flag > environment variable > config file (`--config FILE` / `CONFIG_FILE`) > default.** Every value is validated into typed structures before any work starts. Invalid config exits with code `2` and a message that names the offending key. An empty value counts as unset, so Compose's `${VAR}` for an unset variable falls through to the default.
+
+The config file is a flat TOML table whose keys are the environment names in lower case (`db_host = "db"`, `age_recipients = ["age1…"]`). Unknown keys are rejected, and so are secrets (`db_password`): point `db_password_file` at a secret file instead. v1 variable names (`AWS_BUCKET`, `AWS_MAX_BACKUPS`, …) are rejected with a message naming the replacement. `DB_PASSWORD_FILE` loses one trailing newline and nothing else.
 
 | Env | Flag | Default | Notes |
 |---|---|---|---|
@@ -238,7 +242,7 @@ Precedence: **CLI flag > environment variable > config file (`--config FILE` / `
 | `DB_USER` | `--db-user` | required | |
 | `DB_PASSWORD_FILE` / `DB_PASSWORD` | — | required (one of them) | §6.1 |
 | `DB_DATABASES` | `--db-databases` | all | Comma-separated |
-| `DB_DUMP_OPTIONS` | `--db-dump-options` | — | Denylist in §4.2 |
+| `DB_DUMP_OPTIONS` | `--db-dump-options` | — | Allowlist in §4.2 |
 | `DB_TLS`, `DB_TLS_CA` | `--db-tls`, `--db-tls-ca` | `verify` | |
 | `DB_CONNECT_TIMEOUT` | | `30s` | |
 | `S3_BUCKET` | `--s3-bucket` | required | |
@@ -310,7 +314,8 @@ Cargo workspace
   - Static `x86_64` and `aarch64` Linux musl binaries on GitHub Releases, with SHA-256 sums and **cosign** signatures.
   - Docker image (multi-arch) on Docker Hub (and GHCR), signed with cosign, with an **SBOM** (CycloneDX) and **SLSA provenance** attestation.
   - Publishing to crates.io is optional (Q4).
-- Base image: **Alpine** (decided, Q2) with only the `mariadb-client` package for `mariadb-dump` and its libraries, plus the static musl binary. Run as non-root UID `65532`, digest-pinned `FROM`, the `apk` cache removed. Alpine keeps a shell; that is accepted in exchange for a maintained `mariadb-client` package.
+- Base image: **Alpine** (decided, Q2) with only the `mariadb-client` package for `mariadb-dump` and its libraries, plus the static musl binary. Run as non-root UID `65532`, digest-pinned `FROM`, `apk upgrade` at build time, the `apk` cache removed. Alpine keeps a shell; that is accepted in exchange for a maintained `mariadb-client` package.
+- M1 baseline (Alpine 3.25.1, `mariadb-client` 11.8.10): **71.5 MB, 12 CVEs** (3 high, 6 medium, 3 low), all in BusyBox applets (`wget`, `awk`, the shell) that neither `mariadb-dump` nor the tool uses, and none of them fixed in Alpine 3.25 yet. M5 option, still built from Alpine packages: copy only `mariadb-dump`, its shared libraries (`libssl`, `libcrypto`, `libz`, `libstdc++`, `libgcc_s`, musl) and its client plugins into an empty (`scratch`) runtime stage. That removes BusyBox and the shell, and with them every current CVE.
 - Recommended runtime settings (documented in the Compose and k8s examples): `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `tmpfs` only if the memfd path is unavailable, memory limit `128m`.
 
 ---
@@ -321,7 +326,7 @@ Cargo workspace
 |---|---|
 | Unit (`core`) | Config precedence and validation, option-file escaping (property tests with `proptest`), dump-arg denylist, key naming, retention selection |
 | Pipeline (fakes) | Commit protocol: abort on non-zero exit, on empty output, on timeout and on a signal; complete only when everything succeeded; backpressure bound |
-| Fuzz (`cargo-fuzz`) | Config file parser, `DB_DUMP_OPTIONS` shell-word parser |
+| Fuzz (`cargo-fuzz`, `fuzz/`) | `shell_words` (round-trip), `dump_options` (nothing forbidden is ever accepted), `config_toml`, `config_env` (no panics anywhere in validation), `option_quote` (round-trip through a model of MariaDB's reader), `object_key` (only exact self-written keys are recognised). 30 s per target on change, 5 min nightly |
 | Binary (`assert_cmd`) | The real binary starts, parses `--help` and config errors, returns the documented exit codes (the successor of v1's entrypoint test) |
 | End-to-end (Docker Compose: MariaDB + MinIO) | Full backup, then `restore`, then diff against the source, both with encryption off and on; a failed dump uploads nothing; the password canary (`"`, `\`, `#`, trailing space); count-mode rotation; `If-None-Match` collision; DB TLS verify |
 | Image smoke | The built image runs `--version` and `config check` before it is pushed (keeps v1's `docker-smoke` job) |
@@ -338,7 +343,7 @@ Targets: `core` has ~100 % line coverage. A test fails if peak RSS during a 1 Gi
   - `AWS_BUCKET` → `S3_BUCKET`
   - `AWS_ROOT_PATH` → `S3_PREFIX`
   - `AWS_ENDPOINT` → `S3_ENDPOINT`
-  - `DB_DATABASE` → `DB_DATABASES`
+  - `DB_DATABASE` → `DB_DATABASES` (a single database is now dumped with `--databases`, so its dump includes `CREATE DATABASE` and `USE`)
   - `AWS_MAX_BACKUPS` → `RETENTION_MODE=count` + `RETENTION_COUNT`
   - Secret flags: removed (§6.1)
 - No new mandatory settings. Client-side encryption is opt-in (`ENCRYPTION=age` + `AGE_RECIPIENTS`), and the migration guide recommends switching it on.
@@ -353,11 +358,11 @@ Targets: `core` has ~100 % line coverage. A test fails if peak RSS during a 1 Gi
 |---|---|---|
 | Q1 | Retention default: `lifecycle` (dated keys, age-based) or `versioned` (stable key, count-based by S3, §7.2)? | **Decided:** `lifecycle` (age-based) is the default, `count` stays available; `versioned` is not planned for 2.0 |
 | Q2 | Base image for `mariadb-dump`: Alpine (`mariadb-client`), Wolfi/Chainguard, or Debian distroless plus copied libs? | **Decided:** Alpine (§10) |
-| Q3 | Does `mariadb-dump` accept `--defaults-extra-file=/proc/self/fd/N` (memfd)? | Spike in milestone M1 |
+| Q3 | Does `mariadb-dump` accept `--defaults-extra-file=/proc/self/fd/N` (memfd)? | **Decided:** the option file goes through the child's stdin (`/dev/stdin`), verified (§6.2) |
 | Q4 | Publish to crates.io as well? | Not for 2.0 |
 | Q5 | Same repository (a `v2` branch, then `main`) or a new repository? | **Decided:** this repository. The current `main` (v1.0.2) becomes the `1.x` maintenance branch for security fixes only; v2 is developed on `main` and tagged `v2.0.0` |
-| Q6 | Heartbeat: `reqwest` or something lighter (`ureq` + rustls)? | Measure dependency count in M1 |
-| Q7 | Is `DB_TLS=verify` as the default too strict for Docker-internal networks? | Keep `verify`; the docs show the one-line opt-out |
+| Q6 | Heartbeat: `reqwest` or something lighter (`ureq` + rustls)? | **Decided:** `hyper-util` + `hyper-rustls`, already in the AWS SDK's tree (0 extra crates, against 5 for either alternative) |
+| Q7 | Is `DB_TLS=verify` as the default too strict for Docker-internal networks? | **Decided:** keep `verify`; MariaDB ≥ 11.4 verifies its own certificate through the password (§6.4) |
 | Q8 | Client-side encryption on or off by default? | **Decided:** off by default, configurable (§6.3), matching v1 |
 
 ---

@@ -1,0 +1,64 @@
+# Fuzz targets for the parsers in mariadb-backup-aws-core (spec §11). Outside the main
+# workspace because cargo-fuzz needs a nightly toolchain:
+#
+#   cargo +nightly fuzz run <target> -- -max_total_time=60
+#
+# Targets: shell_words, dump_options, config_toml, config_env, option_quote, object_key.
+
+[package]
+name = "mariadb-backup-aws-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mariadb-backup-aws-core = { path = "../crates/core" }
+jiff = { version = "1", default-features = false, features = ["std"] }
+
+[workspace]
+
+[[bin]]
+name = "shell_words"
+path = "fuzz_targets/shell_words.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dump_options"
+path = "fuzz_targets/dump_options.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_toml"
+path = "fuzz_targets/config_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_env"
+path = "fuzz_targets/config_env.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "option_quote"
+path = "fuzz_targets/option_quote.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "object_key"
+path = "fuzz_targets/object_key.rs"
+test = false
+doc = false
+bench = false

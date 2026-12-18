@@ -1,0 +1,52 @@
+name: Fuzz
+
+on:
+  push:
+    branches: [main]
+    paths: ['crates/core/**', 'fuzz/**', 'Cargo.lock', '.github/workflows/fuzz.yml']
+  pull_request:
+    branches: [main]
+    paths: ['crates/core/**', 'fuzz/**', 'Cargo.lock', '.github/workflows/fuzz.yml']
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # cargo-fuzz needs nightly; pinned so a nightly regression cannot turn CI red.
+  NIGHTLY: nightly-2026-12-17
+  CARGO_FUZZ_VERSION: 0.13.2
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [shell_words, dump_options, config_toml, config_env, option_quote, object_key]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          key: ${{ env.NIGHTLY }}
+      - run: cargo +"$NIGHTLY" install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+      # 30 seconds per target on a change, 5 minutes in the nightly run.
+      - name: Fuzz
+        working-directory: fuzz
+        run: |
+          seconds=30
+          if [ "${{ github.event_name }}" = schedule ]; then seconds=300; fi
+          cargo +"$NIGHTLY" fuzz run ${{ matrix.target }} -- -max_total_time="$seconds"
+      - name: Upload crashing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

@@ -1,7 +1,9 @@
 //! Command-line entrypoint of mariadb-backup-aws (spec §4.1).
 //!
-//! M0 skeleton: the command surface is defined, but every command still reports that it
-//! is not implemented and exits with code 1.
+//! `config check` validates the configuration; the remaining commands are not
+//! implemented yet and exit with code 1.
+
+mod settings;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,12 +12,17 @@ use clap::{Parser, Subcommand};
 
 /// Exit code for an unexpected internal error, and for commands not implemented yet.
 const EXIT_INTERNAL: u8 = 1;
+/// Exit code for a configuration error (spec §8.2).
+const EXIT_CONFIG: u8 = 2;
 
 #[derive(Debug, Parser)]
 #[command(name = "mariadb-backup-aws", version, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+
+    #[command(flatten)]
+    flags: settings::Flags,
 }
 
 #[derive(Debug, Subcommand)]
@@ -48,7 +55,7 @@ enum Command {
 
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
-    /// Validate the configuration and check database and bucket access without dumping.
+    /// Validate the configuration (connectivity checks follow in a later milestone).
     Check,
 }
 
@@ -70,7 +77,23 @@ impl Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    eprintln!("error: `{}` is not implemented yet", cli.command.name());
-
-    ExitCode::from(EXIT_INTERNAL)
+    match cli.command {
+        Command::Config {
+            command: ConfigCommand::Check,
+        } => match settings::load(&cli.flags, std::env::vars_os()) {
+            Ok(loaded) => {
+                print!("{}", settings::summary(&loaded));
+                println!("configuration is valid");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::from(EXIT_CONFIG)
+            }
+        },
+        command => {
+            eprintln!("error: `{}` is not implemented yet", command.name());
+            ExitCode::from(EXIT_INTERNAL)
+        }
+    }
 }

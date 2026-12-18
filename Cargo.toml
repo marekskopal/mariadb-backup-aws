@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/pipeline", "crates/cli"]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "2.0.0-alpha.0"
@@ -12,10 +13,15 @@ publish = false
 
 [workspace.dependencies]
 mariadb-backup-aws-core = { path = "crates/core" }
-mariadb-backup-aws-pipeline = { path = "crates/pipeline" }
 # Minimal feature set: no colour support (drops anstream and its terminal-detection
 # crates) and no "did you mean" suggestions (drops strsim).
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
+secrecy = "0.10"
+thiserror = "2"
+# Parsing only: no serialisation, no preserved formatting. `serde` is needed for
+# toml::Value; serde itself carries no derive macros here.
+toml = { version = "1", default-features = false, features = ["parse", "std", "serde"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -29,6 +35,9 @@ expect_used = "deny"
 panic = "deny"
 indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
+# The crates are internal (publish = false): `# Errors` sections would repeat what the
+# error messages already say.
+missing_errors_doc = "allow"
 
 [profile.release]
 opt-level = 3

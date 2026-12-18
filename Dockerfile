@@ -20,8 +20,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
-# mariadb-client provides mariadb-dump, the only runtime dependency.
-RUN apk add --no-cache mariadb-client \
+# mariadb-client provides mariadb-dump, the only runtime dependency. `apk upgrade`
+# pulls security fixes released after the pinned base digest (busybox, openssl, …), so
+# the image does not ship CVEs that Alpine has already fixed.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache mariadb-client \
     && addgroup -S -g 65532 backup \
     && adduser -S -D -H -u 65532 -G backup -s /sbin/nologin backup
 
