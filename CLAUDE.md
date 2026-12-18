@@ -2,6 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+**This is the `1.x` maintenance branch** (v1, PHP): security fixes only. v2, a rewrite in Rust, is developed on `main` (see `docs/v2/SPEC.md` there). Releases from this branch must not push the Docker `latest` tag.
+
 ## Commands
 
 ```bash

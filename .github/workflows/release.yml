@@ -21,11 +21,14 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
+          # No `latest`: that tag belongs to v2 (built from main). 1.x releases publish
+          # only versioned tags, so a v1 security fix never overwrites v2's `latest`.
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=raw,value=latest
+          flavor: |
+            latest=false
 
       - uses: docker/setup-qemu-action@v3
 

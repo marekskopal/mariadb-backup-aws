@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+v1 is now maintained on the `1.x` branch for security fixes only; `main` holds v2, a
+rewrite in Rust.
+
+### Changed
+- CI runs on the `1.x` branch instead of `main`
+- Releases from `1.x` no longer push the `latest` Docker tag, which is reserved for v2. Pin `marekskopal/mariadb-backup-aws:1` to keep receiving v1 updates
+
 ## [1.0.2] - 2026-10-21
 
 Maintenance release: PHP base image update and test tooling changes. No functional changes to the backup workflow.
